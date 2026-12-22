@@ -1,9 +1,9 @@
-from app.core.database import get_engine
+from app.core.database import create_database_schema
 import app.models
 
 
 def main() -> None:
-    app.models.Base.metadata.create_all(bind=get_engine())
+    create_database_schema()
     print("Database tables created.")
 
 

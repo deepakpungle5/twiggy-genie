@@ -49,6 +49,7 @@ class Restaurant(Base):
     __table_args__ = (
         CheckConstraint("rating IS NULL OR (rating >= 0 AND rating <= 5)", name="rating_range"),
         CheckConstraint("price_band IS NULL OR price_band BETWEEN 1 AND 4", name="price_band_range"),
+        CheckConstraint("delivery_fee >= 0", name="delivery_fee_nonnegative"),
         Index("ix_restaurants_city", "city"),
     )
 
@@ -64,6 +65,9 @@ class Restaurant(Base):
     open_hours: Mapped[str | None] = mapped_column(String(120))
     is_open: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     price_band: Mapped[int | None] = mapped_column(SmallInteger)
+    delivery_fee: Mapped[Decimal] = mapped_column(
+        Numeric(10, 2), nullable=False, default=Decimal("30.00")
+    )
 
     dishes: Mapped[list["Dish"]] = relationship(back_populates="restaurant")
     orders: Mapped[list["Order"]] = relationship(back_populates="restaurant")
@@ -73,7 +77,7 @@ class Dish(Base):
     __tablename__ = "dishes"
     __table_args__ = (
         CheckConstraint("veg_type IN ('veg', 'egg', 'nonveg')", name="veg_type"),
-        CheckConstraint("spice_level BETWEEN 1 AND 5", name="spice_level_range"),
+        CheckConstraint("spice_level BETWEEN 0 AND 5", name="spice_level_range"),
         CheckConstraint("price >= 0", name="price_nonnegative"),
         CheckConstraint("prep_minutes > 0", name="prep_minutes_positive"),
         CheckConstraint("rating IS NULL OR (rating >= 0 AND rating <= 5)", name="rating_range"),
@@ -93,6 +97,8 @@ class Dish(Base):
     price: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
     prep_minutes: Mapped[int] = mapped_column(Integer, nullable=False)
     rating: Mapped[Decimal | None] = mapped_column(Numeric(2, 1))
+    category: Mapped[str | None] = mapped_column(String(80))
+    available: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
 
     restaurant: Mapped["Restaurant"] = relationship(back_populates="dishes")
     cart_items: Mapped[list["CartItem"]] = relationship(back_populates="dish")
@@ -143,7 +149,7 @@ class Order(Base):
     __tablename__ = "orders"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('pending', 'confirmed', 'preparing', 'out_for_delivery', 'delivered', 'cancelled')",
+            "status IN ('PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED', 'CANCELLED')",
             name="status",
         ),
         CheckConstraint("total_amount >= 0", name="total_amount_nonnegative"),
@@ -157,7 +163,7 @@ class Order(Base):
     restaurant_id: Mapped[UUID] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("restaurants.id", ondelete="RESTRICT"), nullable=False
     )
-    status: Mapped[str] = mapped_column(String(30), nullable=False, default="pending")
+    status: Mapped[str] = mapped_column(String(30), nullable=False, default="PLACED")
     total_amount: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
@@ -187,6 +193,7 @@ class OrderItem(Base):
     dish_id: Mapped[UUID] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("dishes.id", ondelete="RESTRICT"), nullable=False
     )
+    dish_name: Mapped[str] = mapped_column(String(200), nullable=False)
     quantity: Mapped[int] = mapped_column(Integer, nullable=False)
     unit_price: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
 

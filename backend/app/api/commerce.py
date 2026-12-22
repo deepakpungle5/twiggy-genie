@@ -1,0 +1,164 @@
+from decimal import Decimal
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Query, status
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.core.dependencies import get_authenticated_user_id
+from app.schemas.commerce import (
+    CartItemRequest,
+    CartItemUpdate,
+    CartResponse,
+    DishResponse,
+    MenuResponse,
+    OrderListResponse,
+    OrderPreviewResponse,
+    OrderResponse,
+    RestaurantListResponse,
+    RestaurantResponse,
+)
+from app.services import commerce
+
+
+router = APIRouter(tags=["commerce"])
+DbSession = Annotated[Session, Depends(get_db)]
+CurrentUserId = Annotated[UUID, Depends(get_authenticated_user_id)]
+
+
+@router.get("/api/restaurants", response_model=RestaurantListResponse)
+def read_restaurants(
+    db: DbSession,
+    city: str | None = None,
+    cuisine: str | None = None,
+    vegetarian: bool | None = None,
+    minimum_rating: Annotated[Decimal | None, Query(ge=0, le=5)] = None,
+    max_delivery_fee: Annotated[Decimal | None, Query(ge=0)] = None,
+    max_delivery_eta: Annotated[int | None, Query(ge=1)] = None,
+    search: str | None = None,
+    is_open: bool | None = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+) -> RestaurantListResponse:
+    return commerce.list_restaurants(
+        db,
+        city=city,
+        cuisine=cuisine,
+        vegetarian=vegetarian,
+        minimum_rating=minimum_rating,
+        max_delivery_fee=max_delivery_fee,
+        max_delivery_eta=max_delivery_eta,
+        search=search,
+        is_open=is_open,
+        offset=offset,
+        limit=limit,
+    )
+
+
+@router.get("/api/restaurants/{restaurant_id}", response_model=RestaurantResponse)
+def read_restaurant(restaurant_id: str, db: DbSession) -> RestaurantResponse:
+    return commerce.get_restaurant(db, restaurant_id)
+
+
+@router.get(
+    "/api/restaurants/{restaurant_id}/menu",
+    response_model=MenuResponse,
+)
+def read_menu(
+    restaurant_id: str,
+    db: DbSession,
+    category: str | None = None,
+    vegetarian: bool | None = None,
+    min_price: Annotated[Decimal | None, Query(ge=0)] = None,
+    max_price: Annotated[Decimal | None, Query(ge=0)] = None,
+    search: str | None = None,
+    available: bool | None = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> MenuResponse:
+    return commerce.list_menu(
+        db,
+        restaurant_id,
+        category=category,
+        vegetarian=vegetarian,
+        min_price=min_price,
+        max_price=max_price,
+        search=search,
+        available=available,
+        offset=offset,
+        limit=limit,
+    )
+
+
+@router.get("/api/dishes/{dish_id}", response_model=DishResponse)
+def read_dish(dish_id: str, db: DbSession) -> DishResponse:
+    return commerce.get_dish(db, dish_id)
+
+
+@router.get("/api/cart", response_model=CartResponse)
+def read_cart(user_id: CurrentUserId, db: DbSession) -> CartResponse:
+    return commerce.get_cart(db, user_id)
+
+
+@router.post("/api/cart/items", response_model=CartResponse, status_code=status.HTTP_200_OK)
+def add_item_to_cart(
+    request: CartItemRequest, user_id: CurrentUserId, db: DbSession
+) -> CartResponse:
+    return commerce.add_cart_item(db, user_id, request.dish_id, request.quantity)
+
+
+@router.patch("/api/cart/items/{item_id}", response_model=CartResponse)
+def change_cart_item(
+    item_id: UUID,
+    request: CartItemUpdate,
+    user_id: CurrentUserId,
+    db: DbSession,
+) -> CartResponse:
+    return commerce.update_cart_item(db, user_id, item_id, request.quantity)
+
+
+@router.delete("/api/cart/items/{item_id}", response_model=CartResponse)
+def delete_cart_item(
+    item_id: UUID, user_id: CurrentUserId, db: DbSession
+) -> CartResponse:
+    return commerce.remove_cart_item(db, user_id, item_id)
+
+
+@router.delete("/api/cart", response_model=CartResponse)
+def delete_cart(user_id: CurrentUserId, db: DbSession) -> CartResponse:
+    return commerce.clear_cart(db, user_id)
+
+
+@router.get("/api/orders", response_model=OrderListResponse)
+def read_orders(
+    user_id: CurrentUserId,
+    db: DbSession,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+) -> OrderListResponse:
+    return commerce.list_orders(db, user_id, offset=offset, limit=limit)
+
+
+@router.get("/api/orders/preview", response_model=OrderPreviewResponse)
+def preview_order(user_id: CurrentUserId, db: DbSession) -> OrderPreviewResponse:
+    return commerce.preview_order(db, user_id)
+
+
+@router.get("/api/orders/{order_id}", response_model=OrderResponse)
+def read_order(
+    order_id: UUID, user_id: CurrentUserId, db: DbSession
+) -> OrderResponse:
+    return commerce.get_order(db, user_id, order_id)
+
+
+@router.post("/api/orders", response_model=OrderResponse, status_code=status.HTTP_201_CREATED)
+def place_order(user_id: CurrentUserId, db: DbSession) -> OrderResponse:
+    return commerce.create_order(db, user_id)
+
+
+@router.post("/api/orders/{order_id}/cancel", response_model=OrderResponse)
+def cancel_order(
+    order_id: UUID, user_id: CurrentUserId, db: DbSession
+) -> OrderResponse:
+    return commerce.cancel_order(db, user_id, order_id)
