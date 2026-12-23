@@ -16,6 +16,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     Uuid,
+    text,
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -118,6 +119,9 @@ class Cart(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
+    version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
 
     user: Mapped["User"] = relationship(back_populates="cart")
     items: Mapped[list["CartItem"]] = relationship(
@@ -153,6 +157,7 @@ class Order(Base):
             name="status",
         ),
         CheckConstraint("total_amount >= 0", name="total_amount_nonnegative"),
+        CheckConstraint("delivery_fee >= 0", name="delivery_fee_nonnegative"),
         Index("ix_orders_user_id_created_at", "user_id", "created_at"),
     )
 
@@ -165,6 +170,9 @@ class Order(Base):
     )
     status: Mapped[str] = mapped_column(String(30), nullable=False, default="PLACED")
     total_amount: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    delivery_fee: Mapped[Decimal] = mapped_column(
+        Numeric(10, 2), nullable=False, default=Decimal("0.00")
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -214,3 +222,27 @@ class OrderConfirmation(Base):
     )
 
     order: Mapped["Order"] = relationship(back_populates="confirmation")
+
+
+class OrderPreviewConfirmation(Base):
+    __tablename__ = "order_preview_confirmations"
+    __table_args__ = (
+        CheckConstraint("cart_version > 0", name="cart_version_positive"),
+        Index("ix_order_preview_confirmations_user_id_expires_at", "user_id", "expires_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    confirmation_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    user_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    cart_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("carts.id", ondelete="CASCADE"), nullable=False
+    )
+    cart_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    cart_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )

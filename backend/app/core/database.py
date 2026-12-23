@@ -84,6 +84,24 @@ def create_database_schema() -> None:
             )
         )
         connection.execute(
+            text("ALTER TABLE carts ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1")
+        )
+        connection.execute(
+            text(
+                "ALTER TABLE orders ADD COLUMN IF NOT EXISTS "
+                "delivery_fee NUMERIC(10, 2) NOT NULL DEFAULT 0.00"
+            )
+        )
+        connection.execute(
+            text("ALTER TABLE orders DROP CONSTRAINT IF EXISTS ck_orders_delivery_fee_nonnegative")
+        )
+        connection.execute(
+            text(
+                "ALTER TABLE orders ADD CONSTRAINT ck_orders_delivery_fee_nonnegative "
+                "CHECK (delivery_fee >= 0)"
+            )
+        )
+        connection.execute(
             text("ALTER TABLE dishes DROP CONSTRAINT IF EXISTS ck_dishes_spice_level_range")
         )
         connection.execute(

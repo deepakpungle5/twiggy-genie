@@ -310,13 +310,22 @@ def test_order_creation_history_tracking_snapshot_and_cancel(
     )
     preview = client.get("/api/orders/preview", headers=headers)
     assert preview.status_code == 200
-    assert preview.json()["total_amount"] == "240.00"
+    assert preview.json()["subtotal"] == "240.00"
+    assert preview.json()["delivery_fee"] == "30.00"
+    assert preview.json()["total_amount"] == "270.00"
     assert preview.json()["delivery_eta_minutes"] == 21
-    response = client.post("/api/orders", headers=headers)
+    confirmation = client.post("/api/orders/preview", headers=headers)
+    assert confirmation.status_code == 200
+    response = client.post(
+        "/api/orders",
+        headers=headers,
+        json={"confirmation_id": confirmation.json()["confirmation_id"]},
+    )
     assert response.status_code == 201
     order = response.json()
     assert order["status"] == "PLACED"
-    assert order["total_amount"] == "240.00"
+    assert order["delivery_fee"] == "30.00"
+    assert order["total_amount"] == "270.00"
     assert order["items"][0]["dish_name"] == "Test Masala Dosa"
     assert order["delivery_eta_minutes"] == 21
     assert client.get("/api/cart", headers=headers).json()["items"] == []
@@ -333,6 +342,54 @@ def test_order_creation_history_tracking_snapshot_and_cancel(
     assert client.post(f"/api/orders/{order['id']}/cancel", headers=headers).status_code == 409
 
 
+def test_order_requires_secure_confirmation_and_rejects_replay_or_cart_changes(
+    client: TestClient, commerce_data: dict[str, object]
+) -> None:
+    headers = _auth(commerce_data)
+    assert client.post("/api/orders", headers=headers, json={}).status_code == 422
+    assert (
+        client.post(
+            "/api/orders", headers=headers, json={"confirmation_id": "x" * 40}
+        ).status_code
+        == 409
+    )
+    client.post(
+        "/api/cart/items",
+        headers=headers,
+        json={"dish_id": str(commerce_data["dish_id"])},
+    )
+    preview = client.post("/api/orders/preview", headers=headers)
+    assert preview.status_code == 200
+    confirmation_id = preview.json()["confirmation_id"]
+    assert len(confirmation_id) >= 40
+
+    client.patch(
+        f"/api/cart/items/{client.get('/api/cart', headers=headers).json()['items'][0]['id']}",
+        headers=headers,
+        json={"quantity": 2},
+    )
+    changed = client.post(
+        "/api/orders", headers=headers, json={"confirmation_id": confirmation_id}
+    )
+    assert changed.status_code == 409
+    assert client.get("/api/orders", headers=headers).json()["total"] == 0
+
+    fresh_preview = client.post("/api/orders/preview", headers=headers)
+    fresh_confirmation_id = fresh_preview.json()["confirmation_id"]
+    placed = client.post(
+        "/api/orders",
+        headers=headers,
+        json={"confirmation_id": fresh_confirmation_id},
+    )
+    assert placed.status_code == 201
+    replay = client.post(
+        "/api/orders",
+        headers=headers,
+        json={"confirmation_id": fresh_confirmation_id},
+    )
+    assert replay.status_code == 409
+
+
 def test_closed_restaurant_and_unavailable_dish_cannot_be_ordered(
     client: TestClient, commerce_data: dict[str, object]
 ) -> None:
@@ -340,11 +397,15 @@ def test_closed_restaurant_and_unavailable_dish_cannot_be_ordered(
     assert client.post(
         "/api/cart/items", headers=headers, json={"dish_id": str(commerce_data["dish_id"])}
     ).status_code == 200
+    preview = client.post("/api/orders/preview", headers=headers)
+    confirmation_id = preview.json()["confirmation_id"]
     with Session(commerce_data["engine"]) as db:
         restaurant = db.get(Restaurant, commerce_data["restaurant_id"])
         restaurant.is_open = False
         db.commit()
-    closed = client.post("/api/orders", headers=headers)
+    closed = client.post(
+        "/api/orders", headers=headers, json={"confirmation_id": confirmation_id}
+    )
     assert closed.status_code == 409
     assert client.get("/api/orders/preview", headers=headers).status_code == 409
 
@@ -354,7 +415,9 @@ def test_closed_restaurant_and_unavailable_dish_cannot_be_ordered(
         dish = db.get(Dish, commerce_data["dish_id"])
         dish.available = False
         db.commit()
-    unavailable = client.post("/api/orders", headers=headers)
+    unavailable = client.post(
+        "/api/orders", headers=headers, json={"confirmation_id": confirmation_id}
+    )
     assert unavailable.status_code == 409
 
 
@@ -367,6 +430,7 @@ def test_order_transaction_rolls_back_and_cart_is_retained(
         headers=headers,
         json={"dish_id": str(commerce_data["dish_id"])},
     )
+    preview = client.post("/api/orders/preview", headers=headers)
 
     def fail_order_item_flush(session, flush_context, instances) -> None:
         if any(isinstance(value, OrderItem) for value in session.new):
@@ -375,7 +439,9 @@ def test_order_transaction_rolls_back_and_cart_is_retained(
     event.listen(Session, "before_flush", fail_order_item_flush)
     try:
         response = TestClient(app, raise_server_exceptions=False).post(
-            "/api/orders", headers=headers
+            "/api/orders",
+            headers=headers,
+            json={"confirmation_id": preview.json()["confirmation_id"]},
         )
     finally:
         event.remove(Session, "before_flush", fail_order_item_flush)

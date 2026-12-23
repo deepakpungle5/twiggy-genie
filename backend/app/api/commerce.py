@@ -16,6 +16,7 @@ from app.schemas.commerce import (
     OrderListResponse,
     OrderPreviewResponse,
     OrderResponse,
+    PlaceOrderRequest,
     RestaurantListResponse,
     RestaurantResponse,
 )
@@ -145,6 +146,13 @@ def preview_order(user_id: CurrentUserId, db: DbSession) -> OrderPreviewResponse
     return commerce.preview_order(db, user_id)
 
 
+@router.post("/api/orders/preview", response_model=OrderPreviewResponse)
+def create_order_preview(
+    user_id: CurrentUserId, db: DbSession
+) -> OrderPreviewResponse:
+    return commerce.create_order_preview(db, user_id)
+
+
 @router.get("/api/orders/{order_id}", response_model=OrderResponse)
 def read_order(
     order_id: UUID, user_id: CurrentUserId, db: DbSession
@@ -153,8 +161,10 @@ def read_order(
 
 
 @router.post("/api/orders", response_model=OrderResponse, status_code=status.HTTP_201_CREATED)
-def place_order(user_id: CurrentUserId, db: DbSession) -> OrderResponse:
-    return commerce.create_order(db, user_id)
+def place_order(
+    request: PlaceOrderRequest, user_id: CurrentUserId, db: DbSession
+) -> OrderResponse:
+    return commerce.create_order(db, user_id, request)
 
 
 @router.post("/api/orders/{order_id}/cancel", response_model=OrderResponse)

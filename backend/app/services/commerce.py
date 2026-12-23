@@ -1,13 +1,26 @@
+import hashlib
+import json
 import math
+import secrets
 from decimal import Decimal
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from fastapi import HTTPException, status
-from sqlalchemy import func, select
-from sqlalchemy.exc import SQLAlchemyError
+from fastapi import HTTPException
+from sqlalchemy import cast, func, not_, select
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Session, selectinload
 
-from app.models import Cart, CartItem, Dish, Order, OrderItem, Restaurant, User
+from app.models import (
+    Cart,
+    CartItem,
+    Dish,
+    Order,
+    OrderItem,
+    OrderPreviewConfirmation,
+    Restaurant,
+    User,
+)
 from app.schemas.commerce import (
     CartItemResponse,
     CartResponse,
@@ -17,6 +30,7 @@ from app.schemas.commerce import (
     OrderListResponse,
     OrderPreviewResponse,
     OrderResponse,
+    PlaceOrderRequest,
     RestaurantListResponse,
     RestaurantResponse,
 )
@@ -26,6 +40,7 @@ ESTIMATED_DELIVERY_DISTANCE_KM = 3
 ESTIMATED_TRAVEL_SPEED_KMH = 20
 TRAVEL_MINUTES = math.ceil(ESTIMATED_DELIVERY_DISTANCE_KM / ESTIMATED_TRAVEL_SPEED_KMH * 60)
 DEFAULT_PREP_MINUTES = 15
+ORDER_PREVIEW_TTL = timedelta(minutes=5)
 ORDER_TRANSITIONS = {
     "PLACED": "ACCEPTED",
     "ACCEPTED": "PREPARING",
@@ -168,6 +183,8 @@ def list_menu(
     available: bool | None,
     offset: int,
     limit: int,
+    diet: str | None = None,
+    excluded_allergens: list[str] | None = None,
 ) -> MenuResponse:
     restaurant = _find_restaurant(db, restaurant_id)
     if restaurant is None:
@@ -177,6 +194,14 @@ def list_menu(
         query = query.where(func.lower(Dish.category) == category.strip().lower())
     if vegetarian:
         query = query.where(Dish.veg_type == "veg")
+    if diet in {"veg", "jain"}:
+        query = query.where(Dish.veg_type == "veg")
+    elif diet == "eggetarian":
+        query = query.where(Dish.veg_type.in_(["veg", "egg"]))
+    if diet == "jain":
+        query = query.where(Dish.jain_friendly.is_(True))
+    for allergen in excluded_allergens or []:
+        query = query.where(not_(cast(Dish.allergens, JSONB).contains([allergen])))
     if min_price is not None:
         query = query.where(Dish.price >= min_price)
     if max_price is not None:
@@ -237,6 +262,21 @@ def _cart_response(cart: Cart | None) -> CartResponse:
     return CartResponse(id=cart.id, restaurant_id=restaurant_id, items=items, total=total)
 
 
+def _validate_dietary_compatibility(user: User, cart: Cart) -> None:
+    for item in cart.items:
+        dish = item.dish
+        compatible = (
+            user.diet not in {"veg", "jain"} or dish.veg_type == "veg"
+        ) and (user.diet != "jain" or dish.jain_friendly) and (
+            user.diet != "eggetarian" or dish.veg_type != "nonveg"
+        )
+        if not compatible or set(user.allergens).intersection(dish.allergens):
+            raise HTTPException(
+                status_code=409,
+                detail="Cart contains dishes incompatible with the user's dietary profile.",
+            )
+
+
 def get_cart(db: Session, user_id: UUID) -> CartResponse:
     return _cart_response(_cart_for_user(db, user_id))
 
@@ -255,6 +295,18 @@ def add_cart_item(
     if not dish.available or not dish.restaurant.is_open:
         raise HTTPException(status_code=409, detail="Dish or restaurant is unavailable.")
     cart = _cart_for_user(db, user_id, create=True)
+    user = db.get(User, user_id)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Authenticated user no longer exists.")
+    if not (
+        (user.diet not in {"veg", "jain"} or dish.veg_type == "veg")
+        and (user.diet != "jain" or dish.jain_friendly)
+        and (user.diet != "eggetarian" or dish.veg_type != "nonveg")
+    ) or set(user.allergens).intersection(dish.allergens):
+        raise HTTPException(
+            status_code=409,
+            detail="Dish is incompatible with the user's dietary profile.",
+        )
     if cart.items and cart.items[0].dish.restaurant_id != dish.restaurant_id:
         raise HTTPException(status_code=409, detail="A cart cannot contain multiple restaurants.")
     item = next((existing for existing in cart.items if existing.dish_id == dish.id), None)
@@ -264,6 +316,7 @@ def add_cart_item(
         raise HTTPException(status_code=422, detail="Cart item quantity cannot exceed 99.")
     else:
         item.quantity += quantity
+    cart.version += 1
     db.commit()
     cart = _cart_for_user(db, user_id)
     return _cart_response(cart)
@@ -286,6 +339,7 @@ def update_cart_item(
 ) -> CartResponse:
     _require_user(db, user_id)
     item = _owned_cart_item(db, user_id, item_id)
+    item.cart.version += 1
     item.quantity = quantity
     db.commit()
     return _cart_response(_cart_for_user(db, user_id))
@@ -294,6 +348,7 @@ def update_cart_item(
 def remove_cart_item(db: Session, user_id: UUID, item_id: UUID) -> CartResponse:
     _require_user(db, user_id)
     item = _owned_cart_item(db, user_id, item_id)
+    item.cart.version += 1
     item.cart.items.remove(item)
     db.commit()
     return _cart_response(_cart_for_user(db, user_id))
@@ -305,6 +360,7 @@ def clear_cart(db: Session, user_id: UUID) -> CartResponse:
     if cart is not None:
         for item in list(cart.items):
             cart.items.remove(item)
+        cart.version += 1
         db.commit()
     return _cart_response(_cart_for_user(db, user_id))
 
@@ -315,6 +371,7 @@ def _order_response(order: Order) -> OrderResponse:
         id=order.id,
         restaurant_id=order.restaurant_id,
         status=order.status,
+        delivery_fee=order.delivery_fee,
         total_amount=order.total_amount,
         delivery_eta_minutes=eta + TRAVEL_MINUTES,
         created_at=order.created_at,
@@ -333,7 +390,9 @@ def _order_response(order: Order) -> OrderResponse:
 
 
 def _validated_cart(db: Session, user_id: UUID) -> tuple[Cart, Restaurant]:
-    _require_user(db, user_id)
+    user = db.get(User, user_id)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Authenticated user no longer exists.")
     cart = _cart_for_user(db, user_id)
     if cart is None or not cart.items:
         raise HTTPException(status_code=400, detail="Cart is empty.")
@@ -342,6 +401,7 @@ def _validated_cart(db: Session, user_id: UUID) -> tuple[Cart, Restaurant]:
         raise HTTPException(status_code=409, detail="Restaurant is closed.")
     if any(not item.dish.available for item in cart.items):
         raise HTTPException(status_code=409, detail="A cart dish is unavailable.")
+    _validate_dietary_compatibility(user, cart)
     return cart, restaurant
 
 
@@ -354,23 +414,111 @@ def preview_order(db: Session, user_id: UUID) -> OrderPreviewResponse:
     )
     return OrderPreviewResponse(
         restaurant_id=restaurant.id,
-        total_amount=cart_response.total,
+        subtotal=cart_response.total,
+        delivery_fee=restaurant.delivery_fee,
+        total_amount=cart_response.total + restaurant.delivery_fee,
         delivery_eta_minutes=eta + TRAVEL_MINUTES,
         items=cart_response.items,
     )
 
 
-def create_order(db: Session, user_id: UUID) -> OrderResponse:
-    cart, restaurant = _validated_cart(db, user_id)
-    order = Order(
-        user_id=user_id,
-        restaurant_id=restaurant.id,
-        status="PLACED",
-        total_amount=sum(
+def _cart_fingerprint(cart: Cart, restaurant: Restaurant) -> str:
+    state = {
+        "cart_id": str(cart.id),
+        "version": cart.version,
+        "restaurant_id": str(restaurant.id),
+        "delivery_fee": str(restaurant.delivery_fee),
+        "items": [
+            {
+                "dish_id": str(item.dish_id),
+                "quantity": item.quantity,
+                "price": str(item.dish.price),
+                "available": item.dish.available,
+            }
+            for item in sorted(cart.items, key=lambda row: str(row.dish_id))
+        ],
+    }
+    return hashlib.sha256(
+        json.dumps(state, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def create_order_preview(db: Session, user_id: UUID) -> OrderPreviewResponse:
+    confirmation_id = secrets.token_urlsafe(32)
+    expires_at = datetime.now(UTC) + ORDER_PREVIEW_TTL
+    with db.begin():
+        cart, restaurant = _validated_cart(db, user_id)
+        fingerprint = _cart_fingerprint(cart, restaurant)
+        cart_response = _cart_response(cart)
+        eta = max(
+            (item.dish.prep_minutes for item in cart.items),
+            default=DEFAULT_PREP_MINUTES,
+        )
+        db.add(
+            OrderPreviewConfirmation(
+                confirmation_hash=hashlib.sha256(confirmation_id.encode("utf-8")).hexdigest(),
+                user_id=user_id,
+                cart_id=cart.id,
+                cart_version=cart.version,
+                cart_fingerprint=fingerprint,
+                expires_at=expires_at,
+            )
+        )
+        preview = OrderPreviewResponse(
+            confirmation_id=confirmation_id,
+            expires_at=expires_at,
+            restaurant_id=restaurant.id,
+            subtotal=cart_response.total,
+            delivery_fee=restaurant.delivery_fee,
+            total_amount=cart_response.total + restaurant.delivery_fee,
+            delivery_eta_minutes=eta + TRAVEL_MINUTES,
+            items=cart_response.items,
+        )
+    return preview
+
+
+def create_order(
+    db: Session, user_id: UUID, request: PlaceOrderRequest
+) -> OrderResponse:
+    confirmation_hash = hashlib.sha256(request.confirmation_id.encode("utf-8")).hexdigest()
+    now = datetime.now(UTC)
+    order_id: UUID
+    with db.begin():
+        confirmation = db.scalar(
+            select(OrderPreviewConfirmation)
+            .where(OrderPreviewConfirmation.confirmation_hash == confirmation_hash)
+            .with_for_update()
+        )
+        if confirmation is None:
+            raise HTTPException(status_code=409, detail="Order confirmation is invalid.")
+        if confirmation.user_id != user_id:
+            raise HTTPException(status_code=404, detail="Order confirmation not found.")
+        if confirmation.used_at is not None:
+            raise HTTPException(status_code=409, detail="Order confirmation has already been used.")
+        if confirmation.expires_at <= now:
+            raise HTTPException(status_code=409, detail="Order confirmation has expired.")
+
+        cart, restaurant = _validated_cart(db, user_id)
+        if (
+            cart.id != confirmation.cart_id
+            or cart.version != confirmation.cart_version
+            or _cart_fingerprint(cart, restaurant) != confirmation.cart_fingerprint
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Cart changed after preview; generate a new order confirmation.",
+            )
+
+        subtotal = sum(
             (item.dish.price * item.quantity for item in cart.items), Decimal("0.00")
-        ),
-    )
-    try:
+        )
+        order = Order(
+            user_id=user_id,
+            restaurant_id=restaurant.id,
+            status="PLACED",
+            delivery_fee=restaurant.delivery_fee,
+            total_amount=subtotal + restaurant.delivery_fee,
+        )
         db.add(order)
         db.flush()
         for cart_item in list(cart.items):
@@ -384,13 +532,12 @@ def create_order(db: Session, user_id: UUID) -> OrderResponse:
                 )
             )
             db.delete(cart_item)
-        db.commit()
-    except SQLAlchemyError:
-        db.rollback()
-        raise
+        cart.version += 1
+        confirmation.used_at = now
+        order_id = order.id
+
     persisted_order = db.scalar(
-        select(Order)
-        .where(Order.id == order.id, Order.user_id == user_id)
+        select(Order).where(Order.id == order_id, Order.user_id == user_id)
         .options(selectinload(Order.items).selectinload(OrderItem.dish))
     )
     if persisted_order is None:

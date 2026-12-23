@@ -8,4 +8,4 @@ PyJWT
 python-dotenv
 pytest
 httpx
-mcp
+mcp>=2,<3

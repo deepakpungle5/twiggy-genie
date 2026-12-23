@@ -6,6 +6,7 @@ from app.models.entities import (
     Order,
     OrderConfirmation,
     OrderItem,
+    OrderPreviewConfirmation,
     Restaurant,
     User,
 )
@@ -18,6 +19,7 @@ __all__ = [
     "Order",
     "OrderConfirmation",
     "OrderItem",
+    "OrderPreviewConfirmation",
     "Restaurant",
     "User",
 ]

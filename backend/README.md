@@ -89,13 +89,14 @@ The interactive, generated reference is available at `/docs` and `/openapi.json`
 | `PATCH` | `/api/cart/items/{item_id}` | Set quantity using `{"quantity":2}`. |
 | `DELETE` | `/api/cart/items/{item_id}` | Remove one item. |
 | `DELETE` | `/api/cart` | Clear the current user's cart. |
-| `GET` | `/api/orders/preview` | Validate and preview the current cart total and ETA without placing an order. |
+| `GET` | `/api/orders/preview` | Read a cart preview without placing an order. |
+| `POST` | `/api/orders/preview` | Validate the cart and create a five-minute, single-use order confirmation. |
 | `GET` | `/api/orders` | Paginated order history for the current user. |
 | `GET` | `/api/orders/{order_id}` | Owned order details/status tracking. |
-| `POST` | `/api/orders` | Validate and place the current cart as an order. |
+| `POST` | `/api/orders` | Place the current cart only with its valid preview `confirmation_id`. |
 | `POST` | `/api/orders/{order_id}/cancel` | Cancel an order only while `PLACED` or `ACCEPTED`. |
 
-Cart and order endpoints require `Authorization: Bearer <access_token>`. Ownership is derived exclusively from the token subject. Cart quantities are limited to 1–99; a cart cannot mix restaurants. Prices are read from PostgreSQL, and a placed order stores the purchased dish name and unit price as a snapshot. Orders start at `PLACED`; the development service advances them one step at a time through `ACCEPTED`, `PREPARING`, `OUT_FOR_DELIVERY`, and `DELIVERED`. Cancellation is terminal.
+Cart and order endpoints require `Authorization: Bearer <access_token>`. Ownership is derived exclusively from the token subject. Cart quantities are limited to 1–99; a cart cannot mix restaurants. Prices are read from PostgreSQL, and a placed order stores the purchased dish name and unit price as a snapshot. To place an order, call `POST /api/orders/preview`, then pass its `confirmation_id` to `POST /api/orders` only after user confirmation. The confirmation is short-lived, single-use, and invalidated by cart changes. Orders start at `PLACED`; the development service advances them one step at a time through `ACCEPTED`, `PREPARING`, `OUT_FOR_DELIVERY`, and `DELIVERED`. Cancellation is terminal.
 
 Example PowerShell requests after obtaining an evaluation token:
 
@@ -106,10 +107,80 @@ Invoke-RestMethod "http://127.0.0.1:8000/api/restaurants?city=Pune&vegetarian=tr
 Invoke-RestMethod "http://127.0.0.1:8000/api/restaurants/R001/menu"
 Invoke-RestMethod "http://127.0.0.1:8000/api/cart/items" -Method Post -Headers $headers `
   -ContentType "application/json" -Body '{"dish_id":"D0001","quantity":2}'
-Invoke-RestMethod "http://127.0.0.1:8000/api/orders" -Method Post -Headers $headers
+$preview = Invoke-RestMethod "http://127.0.0.1:8000/api/orders/preview" -Method Post -Headers $headers
+# Obtain the user's confirmation before placing the order.
+Invoke-RestMethod "http://127.0.0.1:8000/api/orders" -Method Post -Headers $headers `
+  -ContentType "application/json" -Body (@{ confirmation_id = $preview.confirmation_id } | ConvertTo-Json)
 ```
 
 Restaurant and dish identifiers accept either a UUID or the dataset's external IDs (for example, `R001` and `D0001`). Responses include the internal UUID and `external_id`.
+
+## Authenticated remote MCP server
+
+The backend also exposes the official Python MCP SDK's **Streamable HTTP** transport at:
+
+```text
+http://127.0.0.1:8000/mcp
+```
+
+It runs as part of the FastAPI application; start it using the same Uvicorn command above. Each MCP HTTP request, including initialization and tool discovery, must include `Authorization: Bearer <access_token>`. Tokens are verified with the existing JWT verifier, and the persisted user UUID comes only from the verified token subject. MCP is stateless across HTTP requests; no user identity or cart is stored in an MCP session. The allowed Host and Origin values are controlled by `MCP_ALLOWED_HOSTS` and `MCP_ALLOWED_ORIGINS`; configure these for your deployment rather than disabling transport security.
+
+The eight tools read and mutate the existing PostgreSQL commerce records:
+
+| Tool | Purpose |
+| --- | --- |
+| `search_restaurants` | Search restaurants with city, cuisine, dietary availability, rating, fee, ETA, name, open status, and pagination filters. Defaults to the authenticated user's city and dietary preference. |
+| `get_menu` | Read a restaurant's available menu with category, vegetarian, price, and name filters, while applying the user's dietary/allergen profile. |
+| `add_to_cart` | Add an available dish by restaurant and dish ID, using the database price and authenticated user's cart. |
+| `view_cart` | Return the user's cart, subtotal, delivery fee, and total. |
+| `preview_order` | Validate and price the cart; persist a five-minute, single-use confirmation bound to the user and exact cart state. |
+| `place_order` | Place an order only with an unused, unexpired confirmation for the unchanged cart; consume it atomically with order creation. |
+| `track_order` | Return persisted order details and status for an order owned by the caller. |
+| `cancel_order` | Cancel an owned order only while its status is `PLACED` or `ACCEPTED`. |
+
+Tool arguments are validated by the SDK/Pydantic schemas. Restaurant, dish, order, and confirmation data come from PostgreSQL; tool calls never accept a user ID or price. Restaurant and dish descriptions remain untrusted catalog text.
+
+### Connect with MCP Inspector
+
+1. Start PostgreSQL and configure `backend/.env`, then start the backend.
+2. Open MCP Inspector and choose **Streamable HTTP**.
+3. Use `http://127.0.0.1:8000/mcp` as the server URL.
+4. Configure the `Authorization` header as `Bearer <access_token>` using a short-lived development token. Do not paste a real token into project files, source control, or shared screenshots.
+5. Initialize the connection, list the eight tools, and call them with their schema-defined inputs. For example, `get_menu` accepts `{"restaurant_id":"R001"}`; `add_to_cart` accepts `{"restaurant_id":"R001","dish_id":"D0001","quantity":1}`; `place_order` accepts `{"confirmation_id":"<confirmation_id returned by preview_order>"}`.
+
+The MCP purchase flow is `add_to_cart` → `preview_order` → obtain explicit user approval → `place_order`. Preview does not create an order. Confirmation IDs are generated with a cryptographically secure random source; only their SHA-256 digests are stored. Placement locks the confirmation and cart, rechecks restaurant/dish availability and live prices, verifies cart version and fingerprint, and consumes the confirmation in the same database transaction as order creation. Expired, replayed, cross-user, or stale-cart confirmations are rejected. The MCP server does not claim delivery; order tracking returns the persisted lifecycle status.
+
+### MCP client example
+
+Use the official MCP Python SDK client to connect to the running endpoint:
+
+```python
+import asyncio
+
+import httpx2
+from mcp.client.session import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+
+async def main():
+    async with httpx2.AsyncClient(
+        headers={"Authorization": "Bearer <access_token>"}
+    ) as http_client:
+        async with streamable_http_client(
+            "http://127.0.0.1:8000/mcp", http_client=http_client
+        ) as (read_stream, write_stream):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+                tools = await session.list_tools()
+                print([tool.name for tool in tools.tools])
+                restaurants = await session.call_tool(
+                    "search_restaurants", {"city": "Pune", "limit": 10}
+                )
+                print(restaurants)
+
+
+asyncio.run(main())
+```
 
 ## Delivery estimates and source data
 
@@ -142,3 +213,5 @@ python -m compileall -q app tests
 ```
 
 The API persistence and authentication tests use the configured PostgreSQL database. They do not substitute an in-memory or SQLite database. Configure a dedicated test database before running them against data that must be kept. Commerce test fixtures use isolated UUID records and clean them up after each test.
+
+`tests/test_mcp.py` starts the actual Uvicorn application and uses the official MCP Python SDK client against `/mcp`; it covers tool discovery and execution, token validation, ownership, invalid inputs, confirmation expiry/cart binding, and concurrent replay prevention. Run the full suite with `python -m pytest tests -v`.

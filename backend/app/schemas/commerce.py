@@ -121,6 +121,7 @@ class OrderResponse(BaseModel):
     id: UUID
     restaurant_id: UUID
     status: OrderStatus
+    delivery_fee: Decimal
     total_amount: Decimal
     delivery_eta_minutes: int
     created_at: datetime
@@ -128,7 +129,11 @@ class OrderResponse(BaseModel):
 
 
 class OrderPreviewResponse(BaseModel):
+    confirmation_id: str | None = None
+    expires_at: datetime | None = None
     restaurant_id: UUID
+    subtotal: Decimal
+    delivery_fee: Decimal
     total_amount: Decimal
     delivery_eta_minutes: int
     items: list[CartItemResponse]
@@ -139,3 +144,29 @@ class OrderListResponse(BaseModel):
     total: int
     offset: int
     limit: int
+
+
+class PlaceOrderRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    confirmation_id: str = Field(min_length=32, max_length=128)
+
+
+class MCPOrderPreviewResponse(BaseModel):
+    confirmation_id: str
+    expires_at: datetime
+    restaurant_id: UUID
+    subtotal: Decimal
+    delivery_fee: Decimal
+    total_amount: Decimal
+    delivery_eta_minutes: int
+    items: list[CartItemResponse]
+
+
+class MCPCartResponse(BaseModel):
+    cart_id: UUID | None
+    restaurant_id: UUID | None
+    items: list[CartItemResponse]
+    subtotal: Decimal
+    delivery_fee: Decimal
+    total: Decimal
