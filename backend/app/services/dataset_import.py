@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import Dish, Restaurant
+from app.services.profile import normalize_allergens
 
 
 DEFAULT_DATASET_DIR = (
@@ -183,6 +184,14 @@ def validate_dataset(dataset_dir: Path) -> tuple[list[dict], list[dict]]:
             raise ValueError(f"dishes.csv:{line}: rating must be between 0 and 5")
         if len(external_id) > 20:
             raise ValueError(f"dishes.csv:{line}: id exceeds 20 characters")
+        try:
+            normalized_allergens = normalize_allergens(
+                value.strip()
+                for value in (row["allergens"] or "").split(";")
+                if value.strip()
+            )
+        except ValueError as exc:
+            raise ValueError(f"dishes.csv:{line}: {exc}") from None
         dishes.append(
             {
                 "external_id": external_id,
@@ -193,11 +202,7 @@ def validate_dataset(dataset_dir: Path) -> tuple[list[dict], list[dict]]:
                     row["jain_friendly"], "jain_friendly", "dishes.csv", line
                 ),
                 "spice_level": spice_level,
-                "allergens": [
-                    value.strip()
-                    for value in (row["allergens"] or "").split(";")
-                    if value.strip()
-                ],
+                "allergens": normalized_allergens,
                 "price": price,
                 "prep_minutes": prep_minutes,
                 "rating": rating,

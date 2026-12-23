@@ -65,6 +65,8 @@ def test_valid_profiles_are_persisted_and_get_fresh_tokens(
         assert response.status_code == 200
         assert response.json()["token_type"] == "bearer"
         token = response.json()["access_token"]
+        assert response.json()["token"] == token
+        assert response.json()["expires_in"] == 24 * 60 * 60
         user_id = verify_access_token(token)
         created_user_ids.append(user_id)
 
@@ -72,7 +74,7 @@ def test_valid_profiles_are_persisted_and_get_fresh_tokens(
             user = db.get(User, user_id)
             assert user is not None
             assert user.diet == diet
-            assert user.allergens == ["peanuts"]
+            assert user.allergens == ["peanut"]
             assert user.city == "Pune"
             assert user.budget == Decimal("500.00")
 

@@ -1,8 +1,11 @@
 from decimal import Decimal
+import re
 from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.services.profile import normalize_allergens
 
 
 Diet = Literal["veg", "jain", "eggetarian", "nonveg"]
@@ -27,16 +30,58 @@ class EvaluationTokenRequest(BaseModel):
     @field_validator("allergens")
     @classmethod
     def normalize_allergens(cls, allergens: list[str]) -> list[str]:
-        normalized = [allergen.strip() for allergen in allergens]
-        if any(not allergen for allergen in normalized):
-            raise ValueError("allergens must not contain blank values")
+        return normalize_allergens(allergens)
+
+
+class SignupRequest(EvaluationTokenRequest):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=8, max_length=100)
+    address: str | None = Field(default=None, max_length=200)
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        pattern = re.compile(
+            r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@"
+            r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+            r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$"
+        )
+        if len(normalized) > 254 or not pattern.fullmatch(normalized):
+            raise ValueError("Enter a valid email address.")
+        if len(normalized.split("@", 1)[0]) > 64:
+            raise ValueError("Email local part must not exceed 64 characters.")
         return normalized
+
+    @field_validator("address")
+    @classmethod
+    def normalize_address(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        return normalized or None
+
+
+class LoginRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=100)
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: str) -> str:
+        return SignupRequest.normalize_email(value)
 
 
 class TokenResponse(BaseModel):
     access_token: str
     token_type: Literal["bearer"] = "bearer"
     expires_in: int
+
+
+class EvaluationTokenResponse(TokenResponse):
+    token: str
 
 
 class UserResponse(BaseModel):
@@ -47,3 +92,5 @@ class UserResponse(BaseModel):
     allergens: list[str]
     city: str
     budget: Decimal
+    email: str | None
+    address: str | None

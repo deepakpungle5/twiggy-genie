@@ -40,7 +40,12 @@ class MCPBearerAuthMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope.get("path") not in {"/mcp", "/mcp/"}:
+        if scope["type"] != "http" or scope.get("path") not in {
+            "/",
+            "",
+            "/mcp",
+            "/mcp/",
+        }:
             await self.app(scope, receive, send)
             return
 

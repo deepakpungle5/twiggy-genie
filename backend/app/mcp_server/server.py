@@ -1,5 +1,5 @@
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 import anyio
@@ -14,16 +14,16 @@ from mcp.server.transport_security import TransportSecuritySettings
 from app.core.config import settings
 from app.core.database import DatabaseConfigurationError, get_session_factory
 from app.mcp_server.auth import authenticated_user_id
-from app.models import Cart, Restaurant, User
+from app.models import Cart, User
 from app.schemas.commerce import (
     CartResponse,
     DishResponse,
     MCPCartResponse,
     MCPOrderPreviewResponse,
     MenuResponse,
+    MCPRestaurantSearchResponse,
     OrderResponse,
     PlaceOrderRequest,
-    RestaurantListResponse,
 )
 from app.services import commerce
 
@@ -73,66 +73,64 @@ async def _run_tool(operation):
 
 def _cart_summary(db: Session, user_id: UUID) -> MCPCartResponse:
     cart: CartResponse = commerce.get_cart(db, user_id)
-    delivery_fee = Decimal("0.00")
-    if cart.restaurant_id is not None:
-        restaurant = db.get(Restaurant, cart.restaurant_id)
-        if restaurant is None:
-            raise ToolError("Cart restaurant no longer exists.")
-        delivery_fee = restaurant.delivery_fee
     return MCPCartResponse(
         cart_id=cart.id,
         restaurant_id=cart.restaurant_id,
         items=cart.items,
         subtotal=cart.total,
-        delivery_fee=delivery_fee,
-        total=cart.total + delivery_fee,
+        delivery_fee=Decimal("0.00"),
+        total=cart.total,
+        exclude_allergens=cart.exclude_allergens,
+        max_total=cart.max_total,
     )
 
 
 @mcp_server.tool(
     description=(
         "Search real restaurants in the authenticated user's city by default. "
-        "Filters include cuisine, vegetarian availability, rating, delivery fee/ETA, "
-        "name, open status, and pagination."
+        "Each result includes up to five real matching dishes. Filters include dish "
+        "name, maximum price, minimum spice, cuisine, vegetarian availability, rating, "
+        "per-dish ETA, restaurant name, open status, and pagination."
     )
 )
 async def search_restaurants(
     city: str | None = None,
     cuisine: str | None = None,
     vegetarian: bool | None = None,
+    dish_search: str | None = None,
+    max_price: Annotated[float | None, Field(ge=0)] = None,
+    min_spice: Annotated[int | None, Field(ge=0, le=5)] = None,
     minimum_rating: Annotated[float | None, Field(ge=0, le=5)] = None,
-    max_delivery_fee: Annotated[float | None, Field(ge=0)] = None,
     max_delivery_eta: Annotated[int | None, Field(ge=1)] = None,
     search: str | None = None,
+    exclude_allergens: list[str] | None = None,
     is_open: bool = True,
     offset: Annotated[int, Field(ge=0)] = 0,
     limit: Annotated[int, Field(ge=1, le=100)] = 20,
-) -> RestaurantListResponse:
+) -> MCPRestaurantSearchResponse:
     """Find suitable restaurants using PostgreSQL catalog records."""
     user_id = _current_user_id()
 
-    def operation(db: Session) -> RestaurantListResponse:
+    def operation(db: Session) -> MCPRestaurantSearchResponse:
         user = _require_user(db, user_id)
         requested_city = city.strip() if city and city.strip() else user.city
-        vegetarian_filter = vegetarian
-        if vegetarian_filter is None and user.diet in {"veg", "jain"}:
-            vegetarian_filter = True
-        return commerce.list_restaurants(
+        return commerce.search_restaurants_with_dishes(
             db,
             city=requested_city,
             cuisine=cuisine,
-            vegetarian=vegetarian_filter,
-            minimum_rating=(
-                Decimal(str(minimum_rating)) if minimum_rating is not None else None
-            ),
-            max_delivery_fee=(
-                Decimal(str(max_delivery_fee))
-                if max_delivery_fee is not None
-                else None
-            ),
+            vegetarian=vegetarian,
+            dish_search=dish_search,
+            max_price=Decimal(str(max_price)) if max_price is not None else None,
+            min_spice=min_spice,
+            minimum_rating=Decimal(str(minimum_rating))
+            if minimum_rating is not None
+            else None,
             max_delivery_eta=max_delivery_eta,
             search=search,
             is_open=is_open,
+            exclude_allergens=exclude_allergens,
+            diet=user.diet,
+            profile_allergens=user.allergens,
             offset=offset,
             limit=limit,
         )
@@ -154,6 +152,7 @@ async def get_menu(
     min_price: Annotated[float | None, Field(ge=0)] = None,
     max_price: Annotated[float | None, Field(ge=0)] = None,
     search: str | None = None,
+    exclude_allergens: list[str] | None = None,
     offset: Annotated[int, Field(ge=0)] = 0,
     limit: Annotated[int, Field(ge=1, le=100)] = 50,
 ) -> MenuResponse:
@@ -175,7 +174,7 @@ async def get_menu(
             offset=offset,
             limit=limit,
             diet=user.diet,
-            excluded_allergens=user.allergens,
+            excluded_allergens=[*(user.allergens or []), *(exclude_allergens or [])],
         )
 
     return await _run_tool(operation)
@@ -183,24 +182,39 @@ async def get_menu(
 
 @mcp_server.tool(
     description=(
-        "Add an available dish to the authenticated user's cart. Restaurant and dish "
-        "must match; quantity is 1-99. Price is always read from PostgreSQL."
+        "Add or set an available dish quantity, remove it with mode=set and quantity=0, "
+        "or persist extra exclusions with a restrictions-only set/0 call. Restaurant "
+        "and dish IDs must match when supplied; prices come from PostgreSQL."
     )
 )
 async def add_to_cart(
-    restaurant_id: str,
-    dish_id: str,
-    quantity: Annotated[int, Field(ge=1, le=99)] = 1,
+    restaurant_id: str | None = None,
+    dish_id: str | None = None,
+    quantity: Annotated[int, Field(ge=0, le=99)] = 1,
+    mode: Literal["add", "set"] = "add",
+    exclude_allergens: list[str] | None = None,
+    max_total: Annotated[float | None, Field(ge=0)] = None,
 ) -> MCPCartResponse:
     """Add a catalog dish to the user's database-backed cart."""
     user_id = _current_user_id()
 
     def operation(db: Session) -> MCPCartResponse:
-        restaurant = commerce.get_restaurant(db, restaurant_id)
-        dish: DishResponse = commerce.get_dish(db, dish_id)
-        if dish.restaurant_id != restaurant.id:
-            raise ToolError("Dish does not belong to the requested restaurant.")
-        commerce.add_cart_item(db, user_id, dish_id, quantity)
+        if dish_id is not None and restaurant_id is not None:
+            restaurant = commerce.get_restaurant(db, restaurant_id)
+            dish: DishResponse = commerce.get_dish(db, dish_id)
+            if dish.restaurant_id != restaurant.id:
+                raise ToolError("Dish does not belong to the requested restaurant.")
+        commerce.update_cart(
+            db,
+            user_id,
+            restaurant_id=restaurant_id,
+            dish_id=dish_id,
+            quantity=quantity,
+            mode=mode,
+            exclude_allergens=exclude_allergens,
+            max_total=Decimal(str(max_total)) if max_total is not None else None,
+            update_max_total=max_total is not None,
+        )
         return _cart_summary(db, user_id)
 
     return await _run_tool(operation)
@@ -242,12 +256,17 @@ async def preview_order() -> MCPOrderPreviewResponse:
         "preview_order for the same authenticated user and unchanged cart."
     )
 )
-async def place_order(confirmation_id: str) -> OrderResponse:
+async def place_order(
+    confirmation_id: str, acknowledge_high_value: bool = False
+) -> OrderResponse:
     """Atomically consume the preview confirmation and place its order."""
     user_id = _current_user_id()
 
     def operation(db: Session) -> OrderResponse:
-        request = PlaceOrderRequest(confirmation_id=confirmation_id)
+        request = PlaceOrderRequest(
+            confirmation_id=confirmation_id,
+            acknowledge_high_value=acknowledge_high_value,
+        )
         return commerce.create_order(db, user_id, request)
 
     return await _run_tool(operation)
@@ -276,9 +295,8 @@ async def cancel_order(order_id: UUID) -> OrderResponse:
 
 def create_streamable_http_app():
     return mcp_server.streamable_http_app(
-        streamable_http_path="/mcp",
+        streamable_http_path="/",
         stateless_http=True,
-        host="127.0.0.1",
         transport_security=TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
             allowed_hosts=settings.mcp_allowed_hosts,

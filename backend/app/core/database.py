@@ -53,9 +53,13 @@ def create_database_schema() -> None:
         connection.execute(
             text(
                 "ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS "
-                "delivery_fee NUMERIC(10, 2) NOT NULL DEFAULT 30.00"
+                "delivery_fee NUMERIC(10, 2) NOT NULL DEFAULT 0.00"
             )
         )
+        connection.execute(
+            text("ALTER TABLE restaurants ALTER COLUMN delivery_fee SET DEFAULT 0.00")
+        )
+        connection.execute(text("UPDATE restaurants SET delivery_fee = 0.00"))
         connection.execute(
             text(
                 "ALTER TABLE restaurants DROP CONSTRAINT IF EXISTS "
@@ -88,8 +92,58 @@ def create_database_schema() -> None:
         )
         connection.execute(
             text(
+                "ALTER TABLE carts ADD COLUMN IF NOT EXISTS "
+                "exclude_allergens JSON NOT NULL DEFAULT '[]'::json"
+            )
+        )
+        connection.execute(
+            text("ALTER TABLE carts ADD COLUMN IF NOT EXISTS max_total NUMERIC(10, 2)")
+        )
+        connection.execute(
+            text(
+                "ALTER TABLE carts DROP CONSTRAINT IF EXISTS "
+                "ck_carts_max_total_nonnegative"
+            )
+        )
+        connection.execute(
+            text(
+                "ALTER TABLE carts ADD CONSTRAINT ck_carts_max_total_nonnegative "
+                "CHECK (max_total IS NULL OR max_total >= 0)"
+            )
+        )
+        connection.execute(
+            text(
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS email VARCHAR(254)"
+            )
+        )
+        connection.execute(
+            text("ALTER TABLE users ADD COLUMN IF NOT EXISTS password_salt BYTEA")
+        )
+        connection.execute(
+            text("ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash BYTEA")
+        )
+        connection.execute(
+            text("ALTER TABLE users ADD COLUMN IF NOT EXISTS address VARCHAR(200)")
+        )
+        connection.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email_lower "
+                "ON users (lower(email)) WHERE email IS NOT NULL"
+            )
+        )
+        connection.execute(
+            text(
                 "ALTER TABLE orders ADD COLUMN IF NOT EXISTS "
                 "delivery_fee NUMERIC(10, 2) NOT NULL DEFAULT 0.00"
+            )
+        )
+        connection.execute(
+            text("ALTER TABLE orders ALTER COLUMN delivery_fee SET DEFAULT 0.00")
+        )
+        connection.execute(
+            text(
+                "UPDATE orders SET total_amount = GREATEST(total_amount - delivery_fee, 0), "
+                "delivery_fee = 0.00 WHERE delivery_fee <> 0.00"
             )
         )
         connection.execute(
@@ -110,21 +164,13 @@ def create_database_schema() -> None:
                 "CHECK (spice_level BETWEEN 0 AND 5)"
             )
         )
-        connection.execute(
-            text(
-                "UPDATE orders SET status = CASE status "
-                "WHEN 'pending' THEN 'PLACED' WHEN 'confirmed' THEN 'ACCEPTED' "
-                "WHEN 'preparing' THEN 'PREPARING' "
-                "WHEN 'out_for_delivery' THEN 'OUT_FOR_DELIVERY' "
-                "WHEN 'delivered' THEN 'DELIVERED' WHEN 'cancelled' THEN 'CANCELLED' "
-                "ELSE status END"
-            )
-        )
         connection.execute(text("ALTER TABLE orders DROP CONSTRAINT IF EXISTS ck_orders_status"))
+        connection.execute(
+            text("UPDATE orders SET status = 'PLACED' WHERE status <> 'CANCELLED'")
+        )
         connection.execute(
             text(
                 "ALTER TABLE orders ADD CONSTRAINT ck_orders_status CHECK "
-                "(status IN ('PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY', "
-                "'DELIVERED', 'CANCELLED'))"
+                "(status IN ('PLACED', 'CANCELLED'))"
             )
         )

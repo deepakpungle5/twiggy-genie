@@ -11,12 +11,19 @@ class InvalidCredentialsError(Exception):
     pass
 
 
-def create_access_token(subject: UUID) -> str:
+def create_access_token(
+    subject: UUID, *, expires_delta: timedelta | None = None
+) -> str:
     now = datetime.now(UTC)
     payload = {
         "sub": str(subject),
         "iat": now,
-        "exp": now + timedelta(minutes=settings.access_token_expire_minutes),
+        "exp": now
+        + (
+            expires_delta
+            if expires_delta is not None
+            else timedelta(minutes=settings.access_token_expire_minutes)
+        ),
     }
     return jwt.encode(
         payload,

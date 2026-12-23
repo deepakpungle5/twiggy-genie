@@ -74,6 +74,7 @@ def read_menu(
     min_price: Annotated[Decimal | None, Query(ge=0)] = None,
     max_price: Annotated[Decimal | None, Query(ge=0)] = None,
     search: str | None = None,
+    exclude_allergens: Annotated[list[str] | None, Query()] = None,
     available: bool | None = None,
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
@@ -89,6 +90,7 @@ def read_menu(
         available=available,
         offset=offset,
         limit=limit,
+        excluded_allergens=exclude_allergens,
     )
 
 
@@ -106,7 +108,17 @@ def read_cart(user_id: CurrentUserId, db: DbSession) -> CartResponse:
 def add_item_to_cart(
     request: CartItemRequest, user_id: CurrentUserId, db: DbSession
 ) -> CartResponse:
-    return commerce.add_cart_item(db, user_id, request.dish_id, request.quantity)
+    return commerce.update_cart(
+        db,
+        user_id,
+        restaurant_id=request.restaurant_id,
+        dish_id=request.dish_id,
+        quantity=request.quantity,
+        mode=request.mode,
+        exclude_allergens=request.exclude_allergens,
+        max_total=request.max_total,
+        update_max_total="max_total" in request.model_fields_set,
+    )
 
 
 @router.patch("/api/cart/items/{item_id}", response_model=CartResponse)

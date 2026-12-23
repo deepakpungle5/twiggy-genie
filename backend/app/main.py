@@ -9,6 +9,7 @@ from app.api.evaluation import router as evaluation_router
 from app.core.config import settings
 from app.core.exceptions import register_exception_handlers
 from app.mcp_server.auth import MCPBearerAuthMiddleware
+from app.mcp_server.mount import MCPPathMiddleware
 from app.mcp_server.server import mcp_http_app
 
 
@@ -44,4 +45,7 @@ def health_check() -> dict[str, str]:
     return {"status": "ok"}
 
 
-app.mount("/", MCPBearerAuthMiddleware(mcp_http_app))
+app.add_middleware(
+    MCPPathMiddleware,
+    mcp_app=MCPBearerAuthMiddleware(mcp_http_app),
+)

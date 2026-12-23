@@ -3,7 +3,9 @@ from decimal import Decimal
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from app.services.profile import normalize_allergens
 
 
 OrderStatus = Literal[
@@ -24,7 +26,6 @@ class RestaurantResponse(BaseModel):
     name: str
     city: str
     cuisine: str | None
-    description: str | None
     latitude: Decimal | None
     longitude: Decimal | None
     rating: Decimal | None
@@ -32,7 +33,7 @@ class RestaurantResponse(BaseModel):
     is_open: bool
     price_band: int | None
     delivery_fee: Decimal
-    estimated_delivery_minutes: int
+    estimated_delivery_minutes: int | None
 
 
 class RestaurantListResponse(BaseModel):
@@ -58,6 +59,7 @@ class DishResponse(BaseModel):
     prep_minutes: int
     rating: Decimal | None
     available: bool
+    eta_minutes: int
 
 
 class MenuResponse(BaseModel):
@@ -71,20 +73,49 @@ class MenuResponse(BaseModel):
 class CartItemRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    dish_id: str = Field(min_length=1, max_length=36)
-    quantity: int = Field(default=1, ge=1, le=99)
+    restaurant_id: str | None = Field(default=None, min_length=1, max_length=36)
+    dish_id: str | None = Field(default=None, min_length=1, max_length=36)
+    quantity: int = Field(default=1, ge=0, le=99)
+    mode: Literal["add", "set"] = "add"
+    exclude_allergens: list[str] | None = Field(default=None, max_length=100)
+    max_total: Decimal | None = Field(default=None, ge=0, max_digits=10, decimal_places=2)
 
-    @field_validator("dish_id")
+    @field_validator("restaurant_id", "dish_id")
     @classmethod
-    def validate_dish_identifier(cls, value: str) -> str:
+    def validate_identifier(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         if len(value) <= 20 and all(character.isalnum() or character in "-_" for character in value):
             return value
         try:
             UUID(value)
         except ValueError:
-            raise ValueError("dish_id must be a UUID or dataset external ID") from None
+            raise ValueError("identifier must be a UUID or dataset external ID") from None
         return value
 
+    @field_validator("exclude_allergens")
+    @classmethod
+    def normalize_excluded_allergens(
+        cls, value: list[str] | None
+    ) -> list[str] | None:
+        return normalize_allergens(value) if value is not None else None
+
+    @model_validator(mode="after")
+    def validate_operation(self) -> "CartItemRequest":
+        if self.restaurant_id is None and self.dish_id is None:
+            if (
+                self.mode != "set"
+                or self.quantity != 0
+                or not self.exclude_allergens
+            ):
+                raise ValueError(
+                    "restaurant_id and dish_id are required except for a restrictions-only update."
+                )
+        elif self.dish_id is None:
+            raise ValueError("dish_id is required.")
+        if self.mode == "add" and self.quantity == 0:
+            raise ValueError("quantity must be at least 1 when mode is add.")
+        return self
 
 class CartItemUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -106,6 +137,9 @@ class CartResponse(BaseModel):
     restaurant_id: UUID | None
     items: list[CartItemResponse]
     total: Decimal
+    delivery_fee: Decimal = Decimal("0.00")
+    exclude_allergens: list[str] = Field(default_factory=list)
+    max_total: Decimal | None = None
 
 
 class OrderItemResponse(BaseModel):
@@ -126,6 +160,7 @@ class OrderResponse(BaseModel):
     delivery_eta_minutes: int
     created_at: datetime
     items: list[OrderItemResponse]
+    restaurant_name: str
 
 
 class OrderPreviewResponse(BaseModel):
@@ -137,6 +172,8 @@ class OrderPreviewResponse(BaseModel):
     total_amount: Decimal
     delivery_eta_minutes: int
     items: list[CartItemResponse]
+    high_value: bool
+    over_budget: bool
 
 
 class OrderListResponse(BaseModel):
@@ -150,6 +187,37 @@ class PlaceOrderRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     confirmation_id: str = Field(min_length=32, max_length=128)
+    acknowledge_high_value: bool = False
+
+
+class MCPDishHit(BaseModel):
+    dish_id: UUID
+    name: str
+    price: Decimal
+    spice_level: int
+    veg_type: Literal["veg", "egg", "nonveg"]
+    jain_friendly: bool
+    allergens: list[str]
+    eta_minutes: int
+
+
+class MCPRestaurantHit(BaseModel):
+    id: UUID
+    external_id: str | None
+    name: str
+    city: str
+    cuisine: str | None
+    rating: Decimal | None
+    is_open: bool
+    price_band: int | None
+    dishes: list[MCPDishHit]
+
+
+class MCPRestaurantSearchResponse(BaseModel):
+    items: list[MCPRestaurantHit]
+    total: int
+    offset: int
+    limit: int
 
 
 class MCPOrderPreviewResponse(BaseModel):
@@ -161,6 +229,8 @@ class MCPOrderPreviewResponse(BaseModel):
     total_amount: Decimal
     delivery_eta_minutes: int
     items: list[CartItemResponse]
+    high_value: bool
+    over_budget: bool
 
 
 class MCPCartResponse(BaseModel):
@@ -170,3 +240,5 @@ class MCPCartResponse(BaseModel):
     subtotal: Decimal
     delivery_fee: Decimal
     total: Decimal
+    exclude_allergens: list[str]
+    max_total: Decimal | None

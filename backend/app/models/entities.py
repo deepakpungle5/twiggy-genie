@@ -30,6 +30,13 @@ class User(Base):
         CheckConstraint("diet IN ('veg', 'jain', 'eggetarian', 'nonveg')", name="diet"),
         CheckConstraint("budget > 0", name="budget_positive"),
         Index("ix_users_city", "city"),
+        Index(
+            "uq_users_email_lower",
+            func.lower(text("email")),
+            unique=True,
+            postgresql_where=text("email IS NOT NULL"),
+            sqlite_where=text("email IS NOT NULL"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
@@ -37,6 +44,10 @@ class User(Base):
     allergens: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     city: Mapped[str] = mapped_column(String(120), nullable=False)
     budget: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    email: Mapped[str | None] = mapped_column(String(254), nullable=True)
+    password_salt: Mapped[bytes | None] = mapped_column(nullable=True)
+    password_hash: Mapped[bytes | None] = mapped_column(nullable=True)
+    address: Mapped[str | None] = mapped_column(String(200), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -67,7 +78,7 @@ class Restaurant(Base):
     is_open: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     price_band: Mapped[int | None] = mapped_column(SmallInteger)
     delivery_fee: Mapped[Decimal] = mapped_column(
-        Numeric(10, 2), nullable=False, default=Decimal("30.00")
+        Numeric(10, 2), nullable=False, default=Decimal("0.00"), server_default=text("0.00")
     )
 
     dishes: Mapped[list["Dish"]] = relationship(back_populates="restaurant")
@@ -108,6 +119,9 @@ class Dish(Base):
 
 class Cart(Base):
     __tablename__ = "carts"
+    __table_args__ = (
+        CheckConstraint("max_total IS NULL OR max_total >= 0", name="max_total_nonnegative"),
+    )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
     user_id: Mapped[UUID] = mapped_column(
@@ -122,6 +136,10 @@ class Cart(Base):
     version: Mapped[int] = mapped_column(
         Integer, nullable=False, default=1, server_default=text("1")
     )
+    exclude_allergens: Mapped[list[str]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
+    max_total: Mapped[Decimal | None] = mapped_column(Numeric(10, 2), nullable=True)
 
     user: Mapped["User"] = relationship(back_populates="cart")
     items: Mapped[list["CartItem"]] = relationship(
@@ -153,7 +171,7 @@ class Order(Base):
     __tablename__ = "orders"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED', 'CANCELLED')",
+            "status IN ('PLACED', 'CANCELLED')",
             name="status",
         ),
         CheckConstraint("total_amount >= 0", name="total_amount_nonnegative"),
@@ -171,7 +189,7 @@ class Order(Base):
     status: Mapped[str] = mapped_column(String(30), nullable=False, default="PLACED")
     total_amount: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
     delivery_fee: Mapped[Decimal] = mapped_column(
-        Numeric(10, 2), nullable=False, default=Decimal("0.00")
+        Numeric(10, 2), nullable=False, default=Decimal("0.00"), server_default=text("0.00")
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

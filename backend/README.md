@@ -31,6 +31,8 @@ Edit `backend/.env` and set:
 - `JWT_ALGORITHM`: one of `HS256`, `HS384`, or `HS512`.
 - `ACCESS_TOKEN_EXPIRE_MINUTES`: positive token lifetime.
 - `CORS_ORIGINS`: JSON array of allowed frontend origins.
+- `ORDER_STEP_SECONDS`: seconds per derived order lifecycle state (default `60`).
+- `MCP_ALLOWED_HOSTS` and `MCP_ALLOWED_ORIGINS`: JSON arrays used by the MCP SDK's DNS-rebinding protection. Defaults allow localhost only; add your deployed API hostname/origin here without changing code.
 
 Generate a key with:
 
@@ -56,7 +58,7 @@ python -m app.init_db
 
 The schema uses UUID primary keys, foreign keys, check constraints, uniqueness rules, and indexes. `init_db` creates missing tables without dropping existing data.
 
-`python -m app.init_db` also applies the commerce schema additions for an existing Day 1 database: dish category/availability, restaurant delivery fee, order-item name snapshots, the dataset's valid spice range (`0`–`5`), and the order lifecycle constraint. The migration is idempotent and preserves existing rows. Run it after deploying model changes and before importing data.
+`python -m app.init_db` also applies idempotent migrations for existing databases: dish category/availability and order-item name snapshots; nullable user email, scrypt salt/hash and address; cart version, allergen exclusions and optional maximum subtotal; order preview confirmations; zero delivery fees; dataset spice constraints; and the terminal-only persisted order status constraint. Existing restaurant fees are zeroed, and historic order delivery fees are subtracted from stored totals once before being zeroed. Existing non-cancelled order status values are normalized to `PLACED`; lifecycle progress is now derived from order age. The migration preserves user/catalog/order rows. Run it after deploying model changes and before serving the updated API.
 
 ## Run the backend
 
@@ -72,7 +74,9 @@ python -m uvicorn app.main:app --reload
 
 `/health` is a liveness check; database-backed endpoints report sanitized errors if PostgreSQL is unavailable.
 
-`POST /api/eval/token` creates a fresh persisted user profile and returns an `access_token` bearer token. Authenticated routes verify the JWT signature and load the user using its `sub` claim; client-supplied user IDs are not used for ownership.
+`POST /api/eval/token` creates a fresh persisted evaluation profile and returns both `access_token` and the backwards-compatible `token` alias (the values are identical). Evaluation tokens last 24 hours. `POST /api/auth/signup` accepts email, password, diet, allergens, city, budget and optional address; `POST /api/auth/login` authenticates case-insensitively and returns a seven-day bearer token. Passwords are stored only as salted `hashlib.scrypt` digests. `/api/auth/me` remains available. Signup and evaluation profiles require a city found in the imported restaurant dataset.
+
+Allergen names are normalized to the dataset's canonical values (`dairy`, `gluten`, `soy`, `peanut`, `tree_nut`, `egg`, `shellfish`). Supported aliases include `peanuts`/`groundnut`, `nuts`, `tree nuts`/`tree-nut`, `milk`/`lactose`, `wheat`, `soya`, `eggs`, and `prawn`/`shrimp`. Unsupported allergens return `422`, rather than being ignored.
 
 ## Commerce API
 
@@ -80,12 +84,16 @@ The interactive, generated reference is available at `/docs` and `/openapi.json`
 
 | Method | Path | Purpose |
 | --- | --- | --- |
+| `POST` | `/api/auth/signup` | Create a password account and return a seven-day bearer token. |
+| `POST` | `/api/auth/login` | Authenticate an account and return a seven-day bearer token. |
+| `GET` | `/api/auth/me` | Return the authenticated user's profile without password material. |
+| `POST` | `/api/eval/token` | Create a fresh evaluation profile and 24-hour token (`access_token` and `token`). |
 | `GET` | `/api/restaurants` | Paginated restaurant search. Optional `city`, `cuisine`, `vegetarian`, `minimum_rating`, `max_delivery_fee`, `max_delivery_eta`, `search`, and `is_open` filters; city matches are case-insensitive and exact. |
 | `GET` | `/api/restaurants/{restaurant_id}` | Restaurant details and estimated delivery time. |
 | `GET` | `/api/restaurants/{restaurant_id}/menu` | Paginated menu, filterable by `category`, `vegetarian`, `min_price`, `max_price`, `search`, and `available`. |
 | `GET` | `/api/dishes/{dish_id}` | Dish details. |
 | `GET` | `/api/cart` | Current user's cart (an empty cart is returned when none exists). |
-| `POST` | `/api/cart/items` | Add a dish using `{"dish_id":"<uuid>","quantity":1}`. |
+| `POST` | `/api/cart/items` | Add or set quantity using `{"restaurant_id":"<uuid>","dish_id":"<uuid>","quantity":1,"mode":"add"}`; `mode:"set",quantity:0` removes an item. |
 | `PATCH` | `/api/cart/items/{item_id}` | Set quantity using `{"quantity":2}`. |
 | `DELETE` | `/api/cart/items/{item_id}` | Remove one item. |
 | `DELETE` | `/api/cart` | Clear the current user's cart. |
@@ -96,7 +104,11 @@ The interactive, generated reference is available at `/docs` and `/openapi.json`
 | `POST` | `/api/orders` | Place the current cart only with its valid preview `confirmation_id`. |
 | `POST` | `/api/orders/{order_id}/cancel` | Cancel an order only while `PLACED` or `ACCEPTED`. |
 
-Cart and order endpoints require `Authorization: Bearer <access_token>`. Ownership is derived exclusively from the token subject. Cart quantities are limited to 1–99; a cart cannot mix restaurants. Prices are read from PostgreSQL, and a placed order stores the purchased dish name and unit price as a snapshot. To place an order, call `POST /api/orders/preview`, then pass its `confirmation_id` to `POST /api/orders` only after user confirmation. The confirmation is short-lived, single-use, and invalidated by cart changes. Orders start at `PLACED`; the development service advances them one step at a time through `ACCEPTED`, `PREPARING`, `OUT_FOR_DELIVERY`, and `DELIVERED`. Cancellation is terminal.
+All user-specific cart and order endpoints require `Authorization: Bearer <access_token>`. Ownership is derived exclusively from the verified token subject. Cart quantities are limited to 1–99, a cart cannot mix restaurants, and prices/totals are recalculated from PostgreSQL. `POST /api/cart/items` supports `"add"` and `"set"` modes, monotonic `exclude_allergens`, and a persisted optional `max_total` subtotal limit. A restrictions-only update uses `{"mode":"set","quantity":0,"exclude_allergens":["peanuts"]}` without restaurant/dish IDs. Existing conflicting cart items are retained and named in a `409` response so a user can remove them explicitly. A successful order clears cart items and saved cart restrictions.
+
+Dietary safety is enforced by one shared backend rule at menu filtering, cart addition, preview and placement. Vegetarian profiles cannot receive egg-allergen dishes; Jain adds the Jain-friendly requirement; eggetarian allows veg/egg; incomplete or unknown catalog dietary data fails closed. `max_total` is enforced on cart mutations, preview and placement; the profile budget is shown as a soft `over_budget` warning. Preview reports `high_value` only when subtotal is strictly greater than ₹2,000. For such an order, `POST /api/orders` requires `"acknowledge_high_value":true` in addition to the required confirmation ID.
+
+The order confirmation is short-lived (five minutes), single-use, stored only as a SHA-256 digest, and bound to the user and cart version/fingerprint (including saved restrictions and subtotal). Placement locks the confirmation and cart, revalidates availability, dietary restrictions, prices and maximum subtotal, and consumes the confirmation in the same transaction as order creation. Orders persist `PLACED` or terminal `CANCELLED`; other lifecycle states are derived from age using `ORDER_STEP_SECONDS` through `ACCEPTED`, `PREPARING`, `OUT_FOR_DELIVERY` and `DELIVERED`. Cancellation is allowed only while the derived state is `PLACED` or `ACCEPTED`. There is no manual status-advance endpoint.
 
 Example PowerShell requests after obtaining an evaluation token:
 
@@ -106,7 +118,7 @@ $headers = @{ Authorization = "Bearer $token" }
 Invoke-RestMethod "http://127.0.0.1:8000/api/restaurants?city=Pune&vegetarian=true" -Headers $headers
 Invoke-RestMethod "http://127.0.0.1:8000/api/restaurants/R001/menu"
 Invoke-RestMethod "http://127.0.0.1:8000/api/cart/items" -Method Post -Headers $headers `
-  -ContentType "application/json" -Body '{"dish_id":"D0001","quantity":2}'
+  -ContentType "application/json" -Body '{"restaurant_id":"R001","dish_id":"D0001","quantity":2,"mode":"add","exclude_allergens":["peanuts"],"max_total":500}'
 $preview = Invoke-RestMethod "http://127.0.0.1:8000/api/orders/preview" -Method Post -Headers $headers
 # Obtain the user's confirmation before placing the order.
 Invoke-RestMethod "http://127.0.0.1:8000/api/orders" -Method Post -Headers $headers `
@@ -125,20 +137,20 @@ http://127.0.0.1:8000/mcp
 
 It runs as part of the FastAPI application; start it using the same Uvicorn command above. Each MCP HTTP request, including initialization and tool discovery, must include `Authorization: Bearer <access_token>`. Tokens are verified with the existing JWT verifier, and the persisted user UUID comes only from the verified token subject. MCP is stateless across HTTP requests; no user identity or cart is stored in an MCP session. The allowed Host and Origin values are controlled by `MCP_ALLOWED_HOSTS` and `MCP_ALLOWED_ORIGINS`; configure these for your deployment rather than disabling transport security.
 
-The eight tools read and mutate the existing PostgreSQL commerce records:
+The eight typed-output tools read and mutate the existing PostgreSQL commerce records:
 
 | Tool | Purpose |
 | --- | --- |
-| `search_restaurants` | Search restaurants with city, cuisine, dietary availability, rating, fee, ETA, name, open status, and pagination filters. Defaults to the authenticated user's city and dietary preference. |
-| `get_menu` | Read a restaurant's available menu with category, vegetarian, price, and name filters, while applying the user's dietary/allergen profile. |
-| `add_to_cart` | Add an available dish by restaurant and dish ID, using the database price and authenticated user's cart. |
-| `view_cart` | Return the user's cart, subtotal, delivery fee, and total. |
-| `preview_order` | Validate and price the cart; persist a five-minute, single-use confirmation bound to the user and exact cart state. |
-| `place_order` | Place an order only with an unused, unexpired confirmation for the unchanged cart; consume it atomically with order creation. |
-| `track_order` | Return persisted order details and status for an order owned by the caller. |
-| `cancel_order` | Cancel an owned order only while its status is `PLACED` or `ACCEPTED`. |
+| `search_restaurants` | Find restaurants with matching dishes, filtering by city, cuisine, vegetarian preference, dish name, max dish price, minimum spice, restaurant rating, per-dish ETA, restaurant name/open status, allergens, and pagination. Defaults to the authenticated user's city/diet and returns up to five dish hits per result. |
+| `get_menu` | Read available menu dishes with category, vegetarian, price, name and allergen filters. Returns per-dish `eta_minutes` and availability while enforcing the user's diet/allergens. |
+| `add_to_cart` | Add/set an available dish using database prices, set quantity to zero to remove it, or persist further exclusions with a restrictions-only set/zero call. |
+| `view_cart` | Return the user's cart, saved exclusions/maximum subtotal, item subtotal and zero delivery fee. |
+| `preview_order` | Validate and price the cart; persist a five-minute, single-use confirmation bound to the user and exact cart state. Returns `high_value` and soft `over_budget` flags. |
+| `place_order` | Place an order only with an unused, unexpired confirmation for the unchanged cart. Above ₹2,000 it also requires `acknowledge_high_value:true`; consume confirmation atomically with order creation. |
+| `track_order` | Return owned order details and age-derived status. |
+| `cancel_order` | Cancel an owned order only while its derived status is `PLACED` or `ACCEPTED`. |
 
-Tool arguments are validated by the SDK/Pydantic schemas. Restaurant, dish, order, and confirmation data come from PostgreSQL; tool calls never accept a user ID or price. Restaurant and dish descriptions remain untrusted catalog text.
+Tool arguments are validated by the SDK/Pydantic schemas. Restaurant, dish, order, and confirmation data come from PostgreSQL; tool calls never accept a user ID or price. Restaurant and dish descriptions are not included in REST/MCP response models; their stored source text is never treated as instructions. `MCP_ALLOWED_HOSTS`/`MCP_ALLOWED_ORIGINS` are JSON arrays read at startup; add the deployed hostname and origin in environment configuration while retaining the SDK's transport protections.
 
 ### Connect with MCP Inspector
 
@@ -184,7 +196,7 @@ asyncio.run(main())
 
 ## Delivery estimates and source data
 
-The provided dataset supplies restaurant coordinates and dish preparation minutes, but not categories, delivery fees, delivery addresses, or a routing service. Imported dishes therefore have no category until one is supplied by a later catalog integration. Restaurant delivery fees default to a disclosed flat estimate of ₹30. ETA is a deterministic estimate: restaurant search uses the ceiling of the average available-dish preparation time, order ETA uses the longest selected dish preparation time, and both add 9 travel minutes (assumed 3 km at 20 km/h). These values are estimates, not live routing/GPS data. `is_open` is the dataset's availability flag; opening hours are preserved but not interpreted as a live schedule.
+The supplied dataset provides restaurant coordinates and dish preparation minutes, but no categories, delivery fees, delivery addresses or routing service. Delivery fees are zero. ETA uses the arithmetic latitude/longitude centre of restaurants in the selected restaurant's city, Haversine distance, assumed travel speed of 20 km/h, and a 1.3 multiplier. Per-dish ETA is `ceil(prep_minutes + travel_minutes)`; an order ETA is the longest selected preparation time plus the same travel estimate. Missing restaurant/city coordinates cause an explicit error; no location or GPS data is invented. These are deterministic estimates, not live routing. `is_open` uses dataset availability; opening hours are not interpreted as a live schedule.
 
 ## Import the supplied dataset
 
@@ -212,6 +224,6 @@ python -m pytest
 python -m compileall -q app tests
 ```
 
-The API persistence and authentication tests use the configured PostgreSQL database. They do not substitute an in-memory or SQLite database. Configure a dedicated test database before running them against data that must be kept. Commerce test fixtures use isolated UUID records and clean them up after each test.
+The persistence and authentication tests use the configured PostgreSQL database, not fake success responses or SQLite. Configure a dedicated test database before running them against data that must be kept. Tests use isolated UUID records and clean them up after each test.
 
-`tests/test_mcp.py` starts the actual Uvicorn application and uses the official MCP Python SDK client against `/mcp`; it covers tool discovery and execution, token validation, ownership, invalid inputs, confirmation expiry/cart binding, and concurrent replay prevention. Run the full suite with `python -m pytest tests -v`.
+`tests/test_mcp.py` starts the actual Uvicorn application and uses the official MCP Python SDK **2.4.1** client against `/mcp`; it covers initialization, all tool schemas and calls, token validation, ownership, invalid inputs, confirmation expiry/cart binding, high-value acknowledgements and concurrent replay prevention. Run the full suite with `python -m pytest tests -v`.
