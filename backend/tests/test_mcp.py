@@ -230,7 +230,7 @@ async def _with_mcp_session(url: str, token: str, operation):
 
 
 
-def test_real_mcp_protocol_lists_and_executes_all_eight_tools(
+def test_real_mcp_protocol_lists_and_executes_all_nine_tools(
     remote_mcp_url: str, mcp_data: dict[str, object]
 ) -> None:
     async def workflow(session: ClientSession, initialized):
@@ -242,6 +242,7 @@ def test_real_mcp_protocol_lists_and_executes_all_eight_tools(
             "add_to_cart",
             "view_cart",
             "preview_order",
+            "acknowledge_high_value_order",
             "place_order",
             "track_order",
             "cancel_order",
@@ -250,7 +251,7 @@ def test_real_mcp_protocol_lists_and_executes_all_eight_tools(
         assert "dish_search" in search_schema.input_schema["properties"]
         assert search_schema.output_schema is not None
         place_schema = next(tool for tool in listed.tools if tool.name == "place_order")
-        assert "acknowledge_high_value" in place_schema.input_schema["properties"]
+        assert "acknowledge_high_value" not in place_schema.input_schema["properties"]
         assert initialized.server_info.name == "twiggy-genie-commerce"
 
         restaurants = await session.call_tool(
@@ -754,7 +755,11 @@ def test_remote_mcp_high_value_acknowledgement_thresholds(
         if high_value:
             unacknowledged = await session.call_tool("place_order", arguments)
             assert unacknowledged.is_error
-            arguments["acknowledge_high_value"] = True
+            acknowledgement = await session.call_tool(
+                "acknowledge_high_value_order",
+                {"confirmation_id": preview_data["confirmation_id"]},
+            )
+            assert not acknowledgement.is_error
         placed = await session.call_tool("place_order", arguments)
         assert not placed.is_error
 

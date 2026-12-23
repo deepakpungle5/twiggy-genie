@@ -576,10 +576,54 @@ def test_order_high_value_acknowledgement_thresholds(
         assert preview.json()["over_budget"] is over_budget
         body = {"confirmation_id": preview.json()["confirmation_id"]}
         if high_value:
-            assert client.post("/api/orders", headers=headers, json=body).status_code == 409
-            body["acknowledge_high_value"] = True
+            bypass = client.post("/api/orders", headers=headers, json=body)
+            assert bypass.status_code == 409
+            bypass_with_legacy_flag = client.post(
+                "/api/orders",
+                headers=headers,
+                json={**body, "acknowledge_high_value": True},
+            )
+            assert bypass_with_legacy_flag.status_code == 422
+            acknowledgement = client.post(
+                "/api/orders/acknowledge-high-value",
+                headers=headers,
+                json={"confirmation_id": body["confirmation_id"]},
+            )
+            assert acknowledgement.status_code == 200
+            assert acknowledgement.json() == {"acknowledged": True}
         placed = client.post("/api/orders", headers=headers, json=body)
         assert placed.status_code == 201
+
+
+def test_unsupported_allergen_state_invalidates_preview_and_blocks_ordering(
+    client: TestClient, commerce_data: dict[str, object]
+) -> None:
+    headers = _auth(commerce_data)
+    added = client.post(
+        "/api/cart/items",
+        headers=headers,
+        json={"dish_id": str(commerce_data["dish_id"])},
+    )
+    assert added.status_code == 200
+    preview = client.post("/api/orders/preview", headers=headers)
+    assert preview.status_code == 200
+    confirmation_id = preview.json()["confirmation_id"]
+
+    saved = client.post(
+        "/api/auth/allergen-safety",
+        headers=headers,
+        json={"unsupported_allergens": ["sesame"]},
+    )
+    assert saved.status_code == 200
+    assert saved.json()["blocked"] is True
+
+    old_preview = client.post(
+        "/api/orders", headers=headers, json={"confirmation_id": confirmation_id}
+    )
+    new_preview = client.post("/api/orders/preview", headers=headers)
+    assert old_preview.status_code == 409
+    assert new_preview.status_code == 409
+    assert client.get("/api/orders", headers=headers).json()["total"] == 0
 
 
 def test_description_fields_and_untrusted_text_never_leave_api(

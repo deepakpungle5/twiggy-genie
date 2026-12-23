@@ -187,7 +187,16 @@ class PlaceOrderRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     confirmation_id: str = Field(min_length=32, max_length=128)
-    acknowledge_high_value: bool = False
+
+
+class HighValueOrderAcknowledgementRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    confirmation_id: str = Field(min_length=32, max_length=128)
+
+
+class HighValueOrderAcknowledgementResponse(BaseModel):
+    acknowledged: bool
 
 
 class MCPDishHit(BaseModel):

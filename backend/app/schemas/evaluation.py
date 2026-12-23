@@ -94,3 +94,29 @@ class UserResponse(BaseModel):
     budget: Decimal
     email: str | None
     address: str | None
+
+
+class ChatAllergenSafetyUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    unsupported_allergens: list[str] = Field(default_factory=list, max_length=32)
+
+    @field_validator("unsupported_allergens")
+    @classmethod
+    def normalize_unsupported_allergens(cls, values: list[str]) -> list[str]:
+        normalized: set[str] = set()
+        for value in values:
+            item = value.strip().casefold()
+            if (
+                not item
+                or len(item) > 80
+                or not re.fullmatch(r"[a-z0-9][a-z0-9 _-]*", item)
+            ):
+                raise ValueError("Unsupported allergen names must be plain text.")
+            normalized.add(item)
+        return sorted(normalized)
+
+
+class ChatAllergenSafetyResponse(BaseModel):
+    unsupported_allergens: list[str]
+    blocked: bool

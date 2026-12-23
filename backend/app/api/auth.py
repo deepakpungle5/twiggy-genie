@@ -11,7 +11,18 @@ from app.core.database import session_scope
 from app.core.passwords import hash_password, verify_password
 from app.core.security import create_access_token
 from app.models import User
-from app.schemas.evaluation import LoginRequest, TokenResponse, SignupRequest, UserResponse
+from app.schemas.evaluation import (
+    ChatAllergenSafetyResponse,
+    ChatAllergenSafetyUpdate,
+    LoginRequest,
+    TokenResponse,
+    SignupRequest,
+    UserResponse,
+)
+from app.services.allergen_safety import (
+    add_unsupported_allergens,
+    get_unsupported_allergens,
+)
 from app.services.profile import require_dataset_city
 
 
@@ -90,3 +101,30 @@ def read_current_user(
         )
 
     return UserResponse.model_validate(user)
+
+
+@router.get("/allergen-safety", response_model=ChatAllergenSafetyResponse)
+def read_allergen_safety(
+    user_id: Annotated[UUID, Depends(get_authenticated_user_id)],
+) -> ChatAllergenSafetyResponse:
+    with session_scope() as db:
+        unsupported = get_unsupported_allergens(db, user_id)
+    return ChatAllergenSafetyResponse(
+        unsupported_allergens=unsupported,
+        blocked=bool(unsupported),
+    )
+
+
+@router.post("/allergen-safety", response_model=ChatAllergenSafetyResponse)
+def update_allergen_safety(
+    request: ChatAllergenSafetyUpdate,
+    user_id: Annotated[UUID, Depends(get_authenticated_user_id)],
+) -> ChatAllergenSafetyResponse:
+    with session_scope() as db:
+        unsupported = add_unsupported_allergens(
+            db, user_id, request.unsupported_allergens
+        )
+    return ChatAllergenSafetyResponse(
+        unsupported_allergens=unsupported,
+        blocked=bool(unsupported),
+    )

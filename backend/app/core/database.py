@@ -127,8 +127,20 @@ def create_database_schema() -> None:
         )
         connection.execute(
             text(
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS "
+                "unsupported_allergens JSON NOT NULL DEFAULT '[]'::json"
+            )
+        )
+        connection.execute(
+            text(
                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email_lower "
                 "ON users (lower(email)) WHERE email IS NOT NULL"
+            )
+        )
+        connection.execute(
+            text(
+                "ALTER TABLE order_preview_confirmations ADD COLUMN IF NOT EXISTS "
+                "high_value_acknowledged_at TIMESTAMPTZ"
             )
         )
         connection.execute(

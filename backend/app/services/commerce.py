@@ -26,15 +26,16 @@ from app.schemas.commerce import (
     CartItemResponse,
     CartResponse,
     DishResponse,
+    HighValueOrderAcknowledgementResponse,
     MenuResponse,
+    MCPDishHit,
+    MCPRestaurantHit,
+    MCPRestaurantSearchResponse,
     OrderItemResponse,
     OrderListResponse,
     OrderPreviewResponse,
     OrderResponse,
     PlaceOrderRequest,
-    MCPDishHit,
-    MCPRestaurantHit,
-    MCPRestaurantSearchResponse,
     RestaurantListResponse,
     RestaurantResponse,
 )
@@ -527,6 +528,13 @@ def update_cart(
     user = db.get(User, user_id)
     if user is None:
         raise HTTPException(status_code=401, detail="Authenticated user no longer exists.")
+    if user.unsupported_allergens and (
+        quantity > 0 or dish_id is not None or update_max_total
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Food ordering is blocked by an unsupported allergen restriction.",
+        )
     requested_allergens = normalize_requested_allergens(exclude_allergens or [])
     cart.exclude_allergens = normalize_requested_allergens(
         [*(cart.exclude_allergens or []), *requested_allergens]
@@ -651,15 +659,20 @@ def update_cart_item(
     db: Session, user_id: UUID, item_id: UUID, quantity: int
 ) -> CartResponse:
     _require_user(db, user_id)
+    user = db.get(User, user_id)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Authenticated user no longer exists.")
+    if user.unsupported_allergens and quantity > 0:
+        raise HTTPException(
+            status_code=409,
+            detail="Food ordering is blocked by an unsupported allergen restriction.",
+        )
     item = _owned_cart_item(db, user_id, item_id)
     if quantity == 0:
         item.cart.items.remove(item)
     else:
         item.quantity = quantity
     item.cart.version += 1
-    user = db.get(User, user_id)
-    if user is None:
-        raise HTTPException(status_code=401, detail="Authenticated user no longer exists.")
     _raise_cart_conflicts(_conflicting_dish_names(user, item.cart))
     if item.cart.max_total is not None and _cart_subtotal(item.cart) > item.cart.max_total:
         raise HTTPException(
@@ -744,6 +757,11 @@ def _validated_cart(db: Session, user_id: UUID) -> tuple[Cart, Restaurant]:
     user = db.get(User, user_id)
     if user is None:
         raise HTTPException(status_code=401, detail="Authenticated user no longer exists.")
+    if user.unsupported_allergens:
+        raise HTTPException(
+            status_code=409,
+            detail="Food ordering is blocked by an unsupported allergen restriction.",
+        )
     cart = _cart_for_user(db, user_id)
     if cart is None or not cart.items:
         raise HTTPException(status_code=400, detail="Cart is empty.")
@@ -794,6 +812,7 @@ def _cart_fingerprint(cart: Cart, restaurant: Restaurant, user: User) -> str:
         "cart_exclude_allergens": normalize_allergens(cart.exclude_allergens or []),
         "profile_diet": user.diet,
         "profile_allergens": normalize_allergens(user.allergens or []),
+        "unsupported_allergens": sorted(user.unsupported_allergens or []),
         "items": [
             {
                 "dish_id": str(item.dish_id),
@@ -813,10 +832,15 @@ def create_order_preview(db: Session, user_id: UUID) -> OrderPreviewResponse:
     confirmation_id = secrets.token_urlsafe(32)
     expires_at = datetime.now(UTC) + ORDER_PREVIEW_TTL
     with db.begin():
-        cart, restaurant = _validated_cart(db, user_id)
-        user = db.get(User, user_id)
+        user = db.scalar(select(User).where(User.id == user_id).with_for_update())
         if user is None:
             raise HTTPException(status_code=401, detail="Authenticated user no longer exists.")
+        if user.unsupported_allergens:
+            raise HTTPException(
+                status_code=409,
+                detail="Food ordering is blocked by an unsupported allergen restriction.",
+            )
+        cart, restaurant = _validated_cart(db, user_id)
         fingerprint = _cart_fingerprint(cart, restaurant, user)
         cart_response = _cart_response(cart)
         subtotal = _cart_subtotal(cart)
@@ -855,6 +879,14 @@ def create_order(
     now = datetime.now(UTC)
     order_id: UUID
     with db.begin():
+        user = db.scalar(select(User).where(User.id == user_id).with_for_update())
+        if user is None:
+            raise HTTPException(status_code=401, detail="Authenticated user no longer exists.")
+        if user.unsupported_allergens:
+            raise HTTPException(
+                status_code=409,
+                detail="Food ordering is blocked by an unsupported allergen restriction.",
+            )
         confirmation = db.scalar(
             select(OrderPreviewConfirmation)
             .where(OrderPreviewConfirmation.confirmation_hash == confirmation_hash)
@@ -870,9 +902,6 @@ def create_order(
             raise HTTPException(status_code=409, detail="Order confirmation has expired.")
 
         cart, restaurant = _validated_cart(db, user_id)
-        user = db.get(User, user_id)
-        if user is None:
-            raise HTTPException(status_code=401, detail="Authenticated user no longer exists.")
         if (
             cart.id != confirmation.cart_id
             or cart.version != confirmation.cart_version
@@ -885,7 +914,10 @@ def create_order(
             )
 
         subtotal = _cart_subtotal(cart)
-        if subtotal > Decimal("2000.00") and not request.acknowledge_high_value:
+        if (
+            subtotal > Decimal("2000.00")
+            and confirmation.high_value_acknowledged_at is None
+        ):
             raise HTTPException(
                 status_code=409,
                 detail="This order exceeds ₹2,000 and requires explicit high-value acknowledgement.",
@@ -926,6 +958,55 @@ def create_order(
     if persisted_order is None:
         raise RuntimeError("Committed order could not be reloaded.")
     return _order_response(db, persisted_order)
+
+
+def acknowledge_high_value_order(
+    db: Session, user_id: UUID, confirmation_id: str
+) -> HighValueOrderAcknowledgementResponse:
+    confirmation_hash = hashlib.sha256(confirmation_id.encode("utf-8")).hexdigest()
+    now = datetime.now(UTC)
+    with db.begin():
+        user = db.scalar(select(User).where(User.id == user_id).with_for_update())
+        if user is None:
+            raise HTTPException(status_code=401, detail="Authenticated user no longer exists.")
+        if user.unsupported_allergens:
+            raise HTTPException(
+                status_code=409,
+                detail="Food ordering is blocked by an unsupported allergen restriction.",
+            )
+        confirmation = db.scalar(
+            select(OrderPreviewConfirmation)
+            .where(OrderPreviewConfirmation.confirmation_hash == confirmation_hash)
+            .with_for_update()
+        )
+        if confirmation is None:
+            raise HTTPException(status_code=409, detail="Order confirmation is invalid.")
+        if confirmation.user_id != user_id:
+            raise HTTPException(status_code=404, detail="Order confirmation not found.")
+        if confirmation.used_at is not None:
+            raise HTTPException(status_code=409, detail="Order confirmation has already been used.")
+        if confirmation.expires_at <= now:
+            raise HTTPException(status_code=409, detail="Order confirmation has expired.")
+
+        cart, restaurant = _validated_cart(db, user_id)
+        if (
+            cart.id != confirmation.cart_id
+            or cart.version != confirmation.cart_version
+            or _cart_fingerprint(cart, restaurant, user)
+            != confirmation.cart_fingerprint
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Cart changed after preview; generate a new order confirmation.",
+            )
+        if _cart_subtotal(cart) <= Decimal("2000.00"):
+            raise HTTPException(
+                status_code=409,
+                detail="High-value acknowledgement is only required above ₹2,000.",
+            )
+        if confirmation.high_value_acknowledged_at is None:
+            confirmation.high_value_acknowledged_at = now
+    return HighValueOrderAcknowledgementResponse(acknowledged=True)
 
 
 def list_orders(

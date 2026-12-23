@@ -12,6 +12,8 @@ from app.schemas.commerce import (
     CartItemUpdate,
     CartResponse,
     DishResponse,
+    HighValueOrderAcknowledgementRequest,
+    HighValueOrderAcknowledgementResponse,
     MenuResponse,
     OrderListResponse,
     OrderPreviewResponse,
@@ -177,6 +179,20 @@ def place_order(
     request: PlaceOrderRequest, user_id: CurrentUserId, db: DbSession
 ) -> OrderResponse:
     return commerce.create_order(db, user_id, request)
+
+
+@router.post(
+    "/api/orders/acknowledge-high-value",
+    response_model=HighValueOrderAcknowledgementResponse,
+)
+def acknowledge_high_value_order(
+    request: HighValueOrderAcknowledgementRequest,
+    user_id: CurrentUserId,
+    db: DbSession,
+) -> HighValueOrderAcknowledgementResponse:
+    return commerce.acknowledge_high_value_order(
+        db, user_id, request.confirmation_id
+    )
 
 
 @router.post("/api/orders/{order_id}/cancel", response_model=OrderResponse)

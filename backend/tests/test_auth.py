@@ -1,5 +1,5 @@
 from decimal import Decimal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import jwt
 import pytest
@@ -105,6 +105,64 @@ def test_signup_login_password_storage_and_isolation(client: TestClient) -> None
                 user = db.get(User, user_id)
                 if user is not None:
                     db.delete(user)
+            db.commit()
+
+
+def test_unsupported_chat_allergens_accumulate_per_authenticated_user(
+    client: TestClient,
+) -> None:
+    email = f"allergen-safety-{uuid4()}@example.com"
+    signup = client.post("/api/auth/signup", json=_signup_body(email))
+    assert signup.status_code == 201
+    headers = {"Authorization": f"Bearer {signup.json()['access_token']}"}
+    user_id = verify_access_token(signup.json()["access_token"])
+    other_signup = client.post(
+        "/api/auth/signup", json=_signup_body(f"other-{uuid4()}@example.com")
+    )
+    assert other_signup.status_code == 201
+    other_headers = {
+        "Authorization": f"Bearer {other_signup.json()['access_token']}"
+    }
+
+    try:
+        initial = client.get("/api/auth/allergen-safety", headers=headers)
+        assert initial.status_code == 200
+        assert initial.json() == {"unsupported_allergens": [], "blocked": False}
+
+        updated = client.post(
+            "/api/auth/allergen-safety",
+            headers=headers,
+            json={"unsupported_allergens": [" Sesame ", "FISH", "sesame"]},
+        )
+        assert updated.status_code == 200
+        assert updated.json() == {
+            "unsupported_allergens": ["fish", "sesame"],
+            "blocked": True,
+        }
+
+        attempted_clear = client.post(
+            "/api/auth/allergen-safety",
+            headers=headers,
+            json={"unsupported_allergens": []},
+        )
+        assert attempted_clear.json()["unsupported_allergens"] == ["fish", "sesame"]
+        assert client.get(
+            "/api/auth/allergen-safety", headers=other_headers
+        ).json() == {"unsupported_allergens": [], "blocked": False}
+        assert client.get("/api/auth/allergen-safety").status_code == 401
+        assert (
+            client.post(
+                "/api/auth/allergen-safety",
+                headers=headers,
+                json={"unsupported_allergens": ["x" * 81]},
+            ).status_code
+            == 422
+        )
+    finally:
+        other_id = verify_access_token(other_signup.json()["access_token"])
+        with Session(get_engine()) as db:
+            db.delete(db.get(User, user_id))
+            db.delete(db.get(User, other_id))
             db.commit()
 
 
