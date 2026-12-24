@@ -1,0 +1,179 @@
+import { describe, expect, it, vi } from "vitest";
+
+import {
+  ALLOWED_AGENT_TOOLS,
+  createAuthenticatedMcpClient,
+  createAgentTools,
+  createMcpClientConfig,
+  detectChatAllergens,
+  isExplicitHighValueAcknowledgement,
+  isExplicitOrderConfirmation,
+  isOrderPreviewRequest,
+  parseChatPayload,
+} from "@/lib/agent";
+
+describe("framework-independent Twiggy agent rules", () => {
+  it("normalizes explicit supported allergens and accumulates aliases", () => {
+    expect(
+      detectChatAllergens([
+        "I'm allergic to peanuts, milk, and nuts.",
+        "Please avoid wheat and tree nuts.",
+      ]),
+    ).toEqual({
+      allergens: ["peanut", "dairy", "tree_nut", "gluten"],
+      unsupported: [],
+    });
+  });
+
+  it("does not infer an allergy from incidental or negated mentions", () => {
+    expect(
+      detectChatAllergens([
+        "I like peanut chutney.",
+        "I'm not allergic to peanuts, but avoid dairy.",
+        "I have no fish allergies.",
+      ]),
+    ).toEqual({ allergens: ["dairy"], unsupported: [] });
+  });
+
+  it("blocks unsupported explicit allergens instead of silently dropping them", () => {
+    expect(detectChatAllergens(["I am allergic to sesame and shellfish."])).toEqual({
+      allergens: ["shellfish"],
+      unsupported: ["sesame"],
+    });
+  });
+
+  it("accepts only a plain yes for order confirmation and a separate high-value phrase", () => {
+    expect(isExplicitOrderConfirmation("  YES  ")).toBe(true);
+    expect(isExplicitOrderConfirmation("yes, place the order")).toBe(false);
+    expect(isExplicitOrderConfirmation("yes.")).toBe(false);
+    expect(
+      isExplicitHighValueAcknowledgement("I acknowledge the high-value order"),
+    ).toBe(true);
+    expect(isExplicitHighValueAcknowledgement("yes")).toBe(false);
+  });
+
+  it("recognizes preview requests without treating a plain yes as a preview", () => {
+    expect(isOrderPreviewRequest("Please preview my cart")).toBe(true);
+    expect(isOrderPreviewRequest("I'm ready to place the order")).toBe(true);
+    expect(isOrderPreviewRequest("yes")).toBe(false);
+  });
+
+  it("strips client-supplied tool parts and bounds chat history", () => {
+    const parsed = parseChatPayload({
+      messages: [
+        {
+          role: "assistant",
+          parts: [
+            { type: "text", text: "Which restaurant?" },
+            { type: "tool-place_order", state: "output-available" },
+          ],
+        },
+        { role: "user", parts: [{ type: "text", text: "Show my cart." }] },
+      ],
+    });
+
+    expect(parsed?.messages).toEqual([
+      { role: "assistant", content: "Which restaurant?" },
+      { role: "user", content: "Show my cart." },
+    ]);
+    expect(parseChatPayload({ messages: [] })).toBeNull();
+  });
+
+  it("never includes order execution, preview, or cancellation in the model tool allowlist", () => {
+    expect(ALLOWED_AGENT_TOOLS).not.toContain("place_order");
+    expect(ALLOWED_AGENT_TOOLS).not.toContain("preview_order");
+    expect(ALLOWED_AGENT_TOOLS).not.toContain("cancel_order");
+    expect(ALLOWED_AGENT_TOOLS).not.toContain("acknowledge_high_value_order");
+  });
+
+  it("rejects unsafe MCP URLs before opening a remote connection", async () => {
+    await expect(
+      createAuthenticatedMcpClient("session-token", "https://mcp.example/other"),
+    ).rejects.toThrow("MCP server URL is invalid.");
+    await expect(
+      createAuthenticatedMcpClient(
+        "session-token",
+        "https://user:password@mcp.example/mcp",
+      ),
+    ).rejects.toThrow("MCP server URL is invalid.");
+    await expect(
+      createAuthenticatedMcpClient("session-token", "http://mcp.example/mcp"),
+    ).rejects.toThrow("MCP server URL is invalid.");
+  });
+
+  it("uses the authenticated bearer token and rejects redirects for MCP transport", () => {
+    const config = createMcpClientConfig(
+      "server-only-token",
+      "https://mcp.example/mcp",
+    );
+
+    expect(config.transport).toEqual({
+      type: "http",
+      url: "https://mcp.example/mcp",
+      headers: { Authorization: "Bearer server-only-token" },
+      redirect: "error",
+    });
+    expect(config.maxRetries).toBe(0);
+  });
+
+  it("persists new chat allergens and injects saved restrictions into food tools", async () => {
+    const saved = new Set(["dairy"]);
+    const viewCart = vi.fn(async () => ({
+      exclude_allergens: [...saved],
+    }));
+    const addToCart = vi.fn(async (input: unknown) => {
+      if (
+        typeof input === "object" &&
+        input !== null &&
+        "exclude_allergens" in input &&
+        Array.isArray(input.exclude_allergens)
+      ) {
+        input.exclude_allergens.forEach((value) => {
+          if (typeof value === "string") {
+            saved.add(value);
+          }
+        });
+      }
+      return { exclude_allergens: [...saved] };
+    });
+    const searchRestaurants = vi.fn(async (input: unknown) => input);
+    const remoteTools = {
+      search_restaurants: { execute: searchRestaurants },
+      get_menu: { execute: vi.fn(async (input: unknown) => input) },
+      add_to_cart: { execute: addToCart },
+      view_cart: { execute: viewCart },
+      track_order: { execute: vi.fn(async () => ({})) },
+      place_order: { execute: vi.fn(async () => ({})) },
+      preview_order: { execute: vi.fn(async () => ({})) },
+      acknowledge_high_value_order: { execute: vi.fn(async () => true) },
+    };
+    const client = {
+      tools: vi.fn(async () => remoteTools),
+    };
+
+    const result = await createAgentTools(
+      client as unknown as Parameters<typeof createAgentTools>[0],
+      ["peanut"],
+    );
+    const searchTool = result.tools.search_restaurants;
+    await searchTool.execute?.(
+      { search: "pizza", exclude_allergens: ["soy"] },
+      { toolCallId: "test-tool-call", messages: [], context: {} },
+    );
+
+    expect(addToCart).toHaveBeenCalledWith({
+      mode: "set",
+      quantity: 0,
+      exclude_allergens: ["peanut"],
+    });
+    expect(result.enforcedAllergens).toEqual(["dairy", "peanut"]);
+    expect(searchRestaurants).toHaveBeenCalledOnce();
+    expect(searchRestaurants.mock.calls[0][0]).toEqual({
+      search: "pizza",
+      exclude_allergens: ["soy", "dairy", "peanut"],
+    });
+    expect(Object.keys(result.tools)).not.toContain("place_order");
+    expect(Object.keys(result.tools)).not.toContain("preview_order");
+    expect(Object.keys(result.tools)).not.toContain("acknowledge_high_value_order");
+  });
+});
