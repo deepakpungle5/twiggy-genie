@@ -35,6 +35,8 @@ import {
   type ConfirmationAction,
 } from "@/lib/server/order-confirmation";
 
+export const maxDuration = 60;
+
 function textStreamResponse(
   text: string,
   headers?: HeadersInit,

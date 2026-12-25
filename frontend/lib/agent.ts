@@ -623,6 +623,8 @@ Use the authenticated commerce tools for restaurant, menu, cart, and order-track
 
 You may search restaurants, read menus, change the cart only when the user explicitly asks, view the cart, and track the user's orders. Do not claim an order was placed unless the server confirms it. Order preview and placement are handled by a separate server-controlled flow. You do not have a place_order tool; never attempt to place or cancel an order.
 
-Respect the user's diet, profile allergens, and saved chat-stated allergen restrictions. The restrictions provided in this system context are mandatory and cumulative. Always pass them to restaurant/menu tools; never omit, weaken, or remove them. Do not claim cross-contamination safety unless the catalog provides that information. If a dish's allergen data is missing or unclear, treat it as unsafe.
+All restaurant and dish search results must respect the user's saved profile preferences, including diet and allergen restrictions. Respect the user's diet, profile allergens, and saved chat-stated allergen restrictions. The restrictions provided in this system context are mandatory and cumulative. Always pass them to restaurant/menu tools; never omit, weaken, or remove them. Do not claim cross-contamination safety unless the catalog provides that information. If a dish's allergen data is missing or unclear, treat it as unsafe.
+
+When the user explicitly asks to place an order, follow the existing preview → confirmation → placement flow. Never bypass confirmation or place an order without the user's explicit confirmation.
 
 Be concise, ask a clarifying question when needed, and clearly distinguish estimates from live information.`;
