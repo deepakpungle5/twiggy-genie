@@ -13,25 +13,82 @@ import {
   proxyMutation,
   SESSION_COOKIE,
 } from "@/lib/server/backend-proxy";
+import type {
+  ConfirmationStore,
+  PendingPreview,
+} from "@/lib/agent-runner";
+import { isUuid } from "@/lib/server/validation";
 
 export const PENDING_ORDER_COOKIE = "twiggy_order_confirmation";
 const COOKIE_PATH = "/api";
 const MAX_PENDING_SECONDS = 5 * 60;
 
 export type ConfirmationAction = "confirm" | "acknowledge_high_value";
-type ConfirmationStage = "confirm" | "high_value_ack";
 
-export type PendingOrderConfirmation = {
-  confirmationId: string;
-  expiresAt: number;
-  totalAmount: string;
-  highValue: boolean;
-  stage: ConfirmationStage;
+export type PendingOrderConfirmation = PendingPreview & {
   sessionHash: string;
+};
+
+export type EncryptedCookieConfirmationStore = ConfirmationStore & {
+  apply(response: NextResponse): void;
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function moneyInCents(value: unknown): number | null {
+  const serialized =
+    typeof value === "string"
+      ? value
+      : typeof value === "number" && Number.isFinite(value)
+        ? String(value)
+        : null;
+  if (
+    serialized === null ||
+    !/^(?:0|[1-9]\d*)(?:\.\d{1,2})?$/.test(serialized)
+  ) {
+    return null;
+  }
+  const [whole, fraction = ""] = serialized.split(".");
+  const cents = Number(whole) * 100 + Number(fraction.padEnd(2, "0"));
+  return Number.isSafeInteger(cents) ? cents : null;
+}
+
+function previewItemsTotalInCents(items: unknown): number | null {
+  if (!Array.isArray(items) || items.length === 0) {
+    return null;
+  }
+  let total = 0;
+  for (const item of items) {
+    if (
+      !isRecord(item) ||
+      typeof item.dish_id !== "string" ||
+      !isUuid(item.dish_id) ||
+      typeof item.dish_name !== "string" ||
+      item.dish_name.trim().length === 0 ||
+      typeof item.quantity !== "number" ||
+      !Number.isSafeInteger(item.quantity) ||
+      item.quantity <= 0
+    ) {
+      return null;
+    }
+    const unitPrice = moneyInCents(item.unit_price);
+    const lineTotal = moneyInCents(item.line_total);
+    if (
+      unitPrice === null ||
+      lineTotal === null ||
+      !Number.isSafeInteger(unitPrice * item.quantity) ||
+      unitPrice * item.quantity !== lineTotal
+    ) {
+      return null;
+    }
+    total += lineTotal;
+    if (!Number.isSafeInteger(total)) {
+      return null;
+    }
+  }
+  return total;
 }
 
 function encryptionKey() {
@@ -110,6 +167,39 @@ export function readPendingOrderConfirmation(request: NextRequest) {
   return decryptConfirmation(cookie, accessToken);
 }
 
+export function createEncryptedCookieConfirmationStore(
+  request: NextRequest,
+): EncryptedCookieConfirmationStore {
+  const accessToken = request.cookies.get(SESSION_COOKIE)?.value;
+  let pending = readPendingOrderConfirmation(request);
+  let changed = false;
+  return {
+    async get() {
+      return pending ? { ...pending } : null;
+    },
+    async set(preview) {
+      if (!accessToken) {
+        throw new Error("A session is required to store an order preview.");
+      }
+      pending = { ...preview, sessionHash: sessionHash(accessToken) };
+      changed = true;
+    },
+    async clear() {
+      pending = null;
+      changed = true;
+    },
+    apply(response) {
+      if (!changed) return;
+      if (pending) {
+        setPendingCookie(response, pending);
+      } else {
+        clearPendingOrderCookie(response);
+      }
+      changed = false;
+    },
+  };
+}
+
 function setPendingCookie(
   response: NextResponse,
   state: PendingOrderConfirmation,
@@ -154,7 +244,10 @@ function publicPreview(payload: Record<string, unknown>) {
   };
 }
 
-export async function createOrderPreview(request: NextRequest) {
+export async function createOrderPreview(
+  request: NextRequest,
+  confirmationStore = createEncryptedCookieConfirmationStore(request),
+) {
   const originFailure = csrfError(request);
   if (originFailure) {
     return originFailure;
@@ -185,33 +278,38 @@ export async function createOrderPreview(request: NextRequest) {
       { status: 502 },
     );
   }
+  if (!isRecord(payload)) {
+    return NextResponse.json(
+      { detail: "Order preview service returned an invalid response." },
+      { status: 502 },
+    );
+  }
+  const subtotalCents = moneyInCents(payload.subtotal);
+  const deliveryFeeCents = moneyInCents(payload.delivery_fee);
+  const totalCents = moneyInCents(payload.total_amount);
+  const itemsTotalCents = previewItemsTotalInCents(payload.items);
   if (
-    !isRecord(payload) ||
     typeof payload.confirmation_id !== "string" ||
     payload.confirmation_id.length < 32 ||
     payload.confirmation_id.length > 128 ||
     typeof payload.expires_at !== "string" ||
     !Number.isFinite(Date.parse(payload.expires_at)) ||
     Date.parse(payload.expires_at) <= Date.now() ||
-    typeof payload.total_amount !== "string" &&
-      typeof payload.total_amount !== "number" ||
-    !Number.isFinite(Number(payload.total_amount)) ||
-    Number(payload.total_amount) < 0 ||
-    (typeof payload.subtotal !== "string" &&
-      typeof payload.subtotal !== "number") ||
-    !Number.isFinite(Number(payload.subtotal)) ||
-    Number(payload.subtotal) < 0 ||
-    (typeof payload.delivery_fee !== "string" &&
-      typeof payload.delivery_fee !== "number") ||
-    !Number.isFinite(Number(payload.delivery_fee)) ||
-    Number(payload.delivery_fee) < 0 ||
     typeof payload.restaurant_id !== "string" ||
+    !isUuid(payload.restaurant_id) ||
     typeof payload.delivery_eta_minutes !== "number" ||
     !Number.isInteger(payload.delivery_eta_minutes) ||
     payload.delivery_eta_minutes < 1 ||
-    !Array.isArray(payload.items) ||
     typeof payload.high_value !== "boolean" ||
-    typeof payload.over_budget !== "boolean"
+    typeof payload.over_budget !== "boolean" ||
+    subtotalCents === null ||
+    deliveryFeeCents === null ||
+    totalCents === null ||
+    itemsTotalCents === null ||
+    subtotalCents !== itemsTotalCents ||
+    totalCents !== subtotalCents + deliveryFeeCents ||
+    !Number.isSafeInteger(subtotalCents + deliveryFeeCents) ||
+    payload.high_value !== (subtotalCents > 200000)
   ) {
     return NextResponse.json(
       { detail: "Order preview service returned an invalid response." },
@@ -227,14 +325,14 @@ export async function createOrderPreview(request: NextRequest) {
     status: backendResponse.status,
   });
   try {
-    setPendingCookie(response, {
+    await confirmationStore.set({
       confirmationId: payload.confirmation_id,
       expiresAt,
       totalAmount: String(payload.total_amount),
       highValue: payload.high_value,
       stage: "confirm",
-      sessionHash: sessionHash(accessToken),
     });
+    confirmationStore.apply(response);
   } catch {
     return NextResponse.json(
       { detail: "Order confirmation is not configured." },
@@ -247,6 +345,7 @@ export async function createOrderPreview(request: NextRequest) {
 export async function confirmPendingOrder(
   request: NextRequest,
   action: ConfirmationAction,
+  confirmationStore = createEncryptedCookieConfirmationStore(request),
 ) {
   const originFailure = csrfError(request);
   if (originFailure) {
@@ -260,13 +359,14 @@ export async function confirmPendingOrder(
       { status: 401 },
     );
   }
-  const pending = readPendingOrderConfirmation(request);
+  const pending = await confirmationStore.get();
   if (!pending) {
     const response = NextResponse.json(
       { detail: "Order preview is missing or expired. Preview the cart again." },
       { status: 409 },
     );
-    clearPendingOrderCookie(response);
+    await confirmationStore.clear();
+    confirmationStore.apply(response);
     return response;
   }
 
@@ -294,7 +394,8 @@ export async function confirmPendingOrder(
       },
       { status: 409 },
     );
-    clearPendingOrderCookie(response);
+    await confirmationStore.clear();
+    confirmationStore.apply(response);
     return response;
   }
 
@@ -312,7 +413,7 @@ export async function confirmPendingOrder(
   }
 
   if (pending.stage === "confirm" && pending.highValue) {
-    pending.stage = "high_value_ack";
+    const highValueConfirmation = { ...pending, stage: "high_value_ack" as const };
     const response = NextResponse.json(
       {
         requires_high_value_acknowledgement: true,
@@ -321,7 +422,8 @@ export async function confirmPendingOrder(
       { status: 202 },
     );
     try {
-      setPendingCookie(response, pending);
+      await confirmationStore.set(highValueConfirmation);
+      confirmationStore.apply(response);
     } catch {
       return NextResponse.json(
         { detail: "Order confirmation is not configured." },
@@ -340,7 +442,8 @@ export async function confirmPendingOrder(
     );
     if (!acknowledgementResponse.ok) {
       if (acknowledgementResponse.status < 500) {
-        clearPendingOrderCookie(acknowledgementResponse);
+        await confirmationStore.clear();
+        confirmationStore.apply(acknowledgementResponse);
       }
       return acknowledgementResponse;
     }
@@ -355,9 +458,11 @@ export async function confirmPendingOrder(
     },
   );
   if (backendResponse.ok) {
-    clearPendingOrderCookie(backendResponse);
+    await confirmationStore.clear();
+    confirmationStore.apply(backendResponse);
   } else if (backendResponse.status < 500) {
-    clearPendingOrderCookie(backendResponse);
+    await confirmationStore.clear();
+    confirmationStore.apply(backendResponse);
   }
   return backendResponse;
 }

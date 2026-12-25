@@ -46,9 +46,15 @@ def get_db() -> Generator[Session, None, None]:
         yield session
 
 
-def create_database_schema() -> None:
-    engine = get_engine()
+def create_database_schema(
+    engine: Engine | None = None,
+    *,
+    apply_compatibility_updates: bool = True,
+) -> None:
+    engine = engine or get_engine()
     Base.metadata.create_all(bind=engine)
+    if not apply_compatibility_updates:
+        return
     with engine.begin() as connection:
         connection.execute(
             text(

@@ -10,6 +10,9 @@ from app.models import Dish, Restaurant
 from app.services.profile import normalize_allergens
 
 
+DatasetRows = tuple[list[dict], list[dict]]
+
+
 DEFAULT_DATASET_DIR = (
     Path(__file__).resolve().parents[3]
     / "1797832421911-twiggy_genie_v1"
@@ -97,7 +100,7 @@ def _read_rows(path: Path, required_columns: set[str]) -> list[dict[str, str]]:
         return list(reader)
 
 
-def validate_dataset(dataset_dir: Path) -> tuple[list[dict], list[dict]]:
+def validate_dataset(dataset_dir: Path) -> DatasetRows:
     """Parse and validate the dataset without connecting to the database."""
     restaurant_rows = _read_rows(dataset_dir / "restaurants.csv", RESTAURANT_COLUMNS)
     dish_rows = _read_rows(dataset_dir / "dishes.csv", DISH_COLUMNS)
@@ -211,8 +214,15 @@ def validate_dataset(dataset_dir: Path) -> tuple[list[dict], list[dict]]:
     return restaurants, dishes
 
 
-def import_dataset(db: Session, dataset_dir: Path = DEFAULT_DATASET_DIR) -> ImportStats:
-    restaurants, dishes = validate_dataset(dataset_dir)
+def import_dataset(
+    db: Session,
+    dataset_dir: Path = DEFAULT_DATASET_DIR,
+    *,
+    validated_data: DatasetRows | None = None,
+) -> ImportStats:
+    restaurants, dishes = (
+        validated_data if validated_data is not None else validate_dataset(dataset_dir)
+    )
     with db.begin():
         existing_restaurant_ids = set(
             db.scalars(

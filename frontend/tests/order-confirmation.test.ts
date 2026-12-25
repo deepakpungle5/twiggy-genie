@@ -41,16 +41,25 @@ function request(
   });
 }
 
-function previewPayload(highValue = false) {
+function previewPayload(highValue = false): Record<string, unknown> {
+  const amount = highValue ? "2100.00" : "45.00";
   return {
     confirmation_id: confirmationId,
     expires_at: new Date(Date.now() + 4 * 60_000).toISOString(),
     restaurant_id: "00000000-0000-4000-8000-000000000001",
-    subtotal: "2100.00",
+    subtotal: amount,
     delivery_fee: "0.00",
-    total_amount: highValue ? "2100.00" : "45.00",
+    total_amount: amount,
     delivery_eta_minutes: 30,
-    items: [],
+    items: [
+      {
+        dish_id: "00000000-0000-4000-8000-000000000003",
+        dish_name: "Paneer curry",
+        quantity: 1,
+        unit_price: amount,
+        line_total: amount,
+      },
+    ],
     high_value: highValue,
     over_budget: false,
   };
@@ -135,6 +144,60 @@ describe("server-held order confirmation", () => {
       confirmation_id: confirmationId,
     });
   });
+
+  it.each([
+    "malformed item",
+    "empty items",
+    "inconsistent line total",
+    "inconsistent totals",
+  ])(
+    "does not save confirmation state for a preview with %s",
+    async (problem) => {
+      configure();
+      const payload = previewPayload();
+      if (problem === "malformed item") {
+        payload.items = [
+          {
+            dish_name: "Paneer curry",
+            quantity: 1,
+            unit_price: "45.00",
+            line_total: "45.00",
+          },
+        ];
+      } else if (problem === "empty items") {
+        payload.items = [];
+      } else if (problem === "inconsistent line total") {
+        payload.items = [
+          {
+            dish_id: "00000000-0000-4000-8000-000000000003",
+            dish_name: "Paneer curry",
+            quantity: 1,
+            unit_price: "45.00",
+            line_total: "44.00",
+          },
+        ];
+      } else {
+        payload.subtotal = "46.00";
+      }
+      const fetchMock = vi.fn().mockResolvedValue(Response.json(payload));
+      vi.stubGlobal("fetch", fetchMock);
+
+      const response = await previewOrder(
+        request("/api/orders/preview", {
+          method: "POST",
+          origin: "http://localhost:3000",
+          session: accessToken,
+        }),
+      );
+
+      expect(response.status).toBe(502);
+      expect(await response.json()).toEqual({
+        detail: "Order preview service returned an invalid response.",
+      });
+      expect(response.cookies.get(PENDING_ORDER_COOKIE)).toBeUndefined();
+      expect(fetchMock).toHaveBeenCalledOnce();
+    },
+  );
 
   it("requires a separate high-value acknowledgement and binds the cookie to the session", async () => {
     configure();

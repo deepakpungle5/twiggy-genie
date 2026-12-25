@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from decimal import Decimal
 from uuid import UUID
 
@@ -15,8 +16,11 @@ from app.schemas.evaluation import EvaluationTokenRequest
 
 
 @pytest.fixture
-def client() -> TestClient:
-    return TestClient(app)
+def client(
+    rate_limit_test_host_factory: Callable[[str], str],
+) -> TestClient:
+    host = rate_limit_test_host_factory("evaluation-client")
+    return TestClient(app, client=(host, 54321))
 
 
 @pytest.mark.parametrize(

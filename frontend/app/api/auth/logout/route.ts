@@ -4,11 +4,14 @@ import {
   clearSessionCookie,
   csrfError,
 } from "@/lib/server/backend-proxy";
+import { clearPendingOrderCookie } from "@/lib/server/order-confirmation";
 
 export async function POST(request: NextRequest) {
   const originFailure = csrfError(request);
   if (originFailure) {
     return originFailure;
   }
-  return clearSessionCookie();
+  const response = clearSessionCookie();
+  clearPendingOrderCookie(response);
+  return response;
 }

@@ -12,9 +12,5 @@ export async function GET(request: NextRequest, context: RouteContext) {
   if (!isUuid(restaurantId)) {
     return NextResponse.json({ detail: "Invalid restaurant ID." }, { status: 422 });
   }
-  return proxyGet(
-    request,
-    `/api/restaurants/${restaurantId}/menu`,
-    false,
-  );
+  return proxyGet(request, `/api/restaurants/${restaurantId}/menu`);
 }

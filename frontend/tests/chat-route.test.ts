@@ -8,6 +8,29 @@ import { PENDING_ORDER_COOKIE } from "@/lib/server/order-confirmation";
 const session = "valid-session-token";
 const confirmationId = "chat-preview-confirmation-secret-with-more-than-32-chars";
 
+function validPreviewPayload() {
+  return {
+    confirmation_id: confirmationId,
+    expires_at: new Date(Date.now() + 4 * 60_000).toISOString(),
+    restaurant_id: "00000000-0000-4000-8000-000000000001",
+    subtotal: "45.00",
+    delivery_fee: "0.00",
+    total_amount: "45.00",
+    delivery_eta_minutes: 25,
+    items: [
+      {
+        dish_id: "00000000-0000-4000-8000-000000000003",
+        dish_name: "Paneer curry",
+        quantity: 1,
+        unit_price: "45.00",
+        line_total: "45.00",
+      },
+    ],
+    high_value: false,
+    over_budget: false,
+  };
+}
+
 function request(
   path = "/api/chat",
   options: {
@@ -86,18 +109,7 @@ describe("authenticated chat route", () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
-        Response.json({
-          confirmation_id: confirmationId,
-          expires_at: new Date(Date.now() + 4 * 60_000).toISOString(),
-          restaurant_id: "00000000-0000-4000-8000-000000000001",
-          subtotal: "45.00",
-          delivery_fee: "0.00",
-          total_amount: "45.00",
-          delivery_eta_minutes: 25,
-          items: [],
-          high_value: false,
-          over_budget: false,
-        }),
+        Response.json(validPreviewPayload()),
       )
       .mockResolvedValueOnce(
         Response.json({ blocked: false, unsupported_allergens: [] }),
@@ -157,18 +169,7 @@ describe("authenticated chat route", () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
-        Response.json({
-          confirmation_id: confirmationId,
-          expires_at: new Date(Date.now() + 4 * 60_000).toISOString(),
-          restaurant_id: "00000000-0000-4000-8000-000000000001",
-          subtotal: "45.00",
-          delivery_fee: "0.00",
-          total_amount: "45.00",
-          delivery_eta_minutes: 25,
-          items: [],
-          high_value: false,
-          over_budget: false,
-        }),
+        Response.json(validPreviewPayload()),
       )
       .mockResolvedValueOnce(
         Response.json({ blocked: false, unsupported_allergens: [] }),

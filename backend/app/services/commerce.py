@@ -7,8 +7,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy import cast, func, not_, select
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import settings
@@ -152,40 +151,98 @@ def _dish_response(
 
 
 def _restaurant_responses(
-    db: Session, restaurants: list[Restaurant]
+    db: Session,
+    restaurants: list[Restaurant],
+    eta_by_restaurant: dict[UUID, int] | None = None,
 ) -> list[RestaurantResponse]:
     if not restaurants:
         return []
-    restaurant_ids = [restaurant.id for restaurant in restaurants]
-    dishes = db.scalars(
-        select(Dish)
-        .where(Dish.restaurant_id.in_(restaurant_ids), Dish.available.is_(True))
-        .options(selectinload(Dish.restaurant))
-    ).all()
     dishes_by_restaurant: dict[UUID, list[Dish]] = {}
-    for dish in dishes:
-        dishes_by_restaurant.setdefault(dish.restaurant_id, []).append(dish)
+    if eta_by_restaurant is None:
+        restaurant_ids = [restaurant.id for restaurant in restaurants]
+        dishes = db.scalars(
+            select(Dish)
+            .where(Dish.restaurant_id.in_(restaurant_ids), Dish.available.is_(True))
+            .options(selectinload(Dish.restaurant))
+        ).all()
+        for dish in dishes:
+            dishes_by_restaurant.setdefault(dish.restaurant_id, []).append(dish)
     centres: dict[str, tuple[float, float]] = {}
     responses = []
     for restaurant in restaurants:
-        dish_etas = [
-            _dish_eta_minutes(db, dish, centres)
-            for dish in dishes_by_restaurant.get(restaurant.id, [])
-        ]
+        estimated_eta = (
+            eta_by_restaurant.get(restaurant.id)
+            if eta_by_restaurant is not None
+            else min(
+                (
+                    _dish_eta_minutes(db, dish, centres)
+                    for dish in dishes_by_restaurant.get(restaurant.id, [])
+                ),
+                default=None,
+            )
+        )
         values = {
             column.name: getattr(restaurant, column.name)
             for column in Restaurant.__table__.columns
             if column.name not in {"description", "delivery_fee"}
         }
         values["delivery_fee"] = Decimal("0.00")
-        values["estimated_delivery_minutes"] = min(dish_etas) if dish_etas else None
+        values["estimated_delivery_minutes"] = estimated_eta
         responses.append(RestaurantResponse.model_validate(values))
     return responses
+
+
+def _catalog_context(db: Session, user_id: UUID) -> tuple[User, list[str]]:
+    user = db.get(User, user_id)
+    if user is None:
+        raise HTTPException(
+            status_code=401, detail="Authenticated user no longer exists."
+        )
+    if user.unsupported_allergens:
+        raise HTTPException(
+            status_code=409,
+            detail="Food discovery is blocked by an unsupported allergen restriction.",
+        )
+    cart = _cart_for_user(db, user_id)
+    try:
+        restrictions = normalize_allergens(
+            [*(user.allergens or []), *((cart.exclude_allergens or []) if cart else [])]
+        )
+    except ValueError:
+        raise HTTPException(
+            status_code=409, detail="A saved dietary restriction is invalid."
+        ) from None
+    return user, restrictions
+
+
+def _compatible_available_dishes(
+    db: Session,
+    restaurants: list[Restaurant],
+    diet: str,
+    excluded_allergens: list[str],
+) -> dict[UUID, list[Dish]]:
+    if not restaurants:
+        return {}
+    restaurant_ids = [restaurant.id for restaurant in restaurants]
+    available = db.scalars(
+        select(Dish)
+        .where(
+            Dish.restaurant_id.in_(restaurant_ids),
+            Dish.available.is_(True),
+        )
+        .options(selectinload(Dish.restaurant))
+    ).all()
+    result: dict[UUID, list[Dish]] = {}
+    for dish in available:
+        if dish_is_compatible(dish, diet, excluded_allergens):
+            result.setdefault(dish.restaurant_id, []).append(dish)
+    return result
 
 
 def list_restaurants(
     db: Session,
     *,
+    user_id: UUID,
     city: str | None,
     cuisine: str | None,
     vegetarian: bool | None,
@@ -197,22 +254,12 @@ def list_restaurants(
     offset: int,
     limit: int,
 ) -> RestaurantListResponse:
+    user, excluded_allergens = _catalog_context(db, user_id)
     query = select(Restaurant)
     if city:
         query = query.where(func.lower(Restaurant.city) == city.strip().lower())
     if cuisine:
         query = query.where(Restaurant.cuisine.ilike(f"%{cuisine.strip()}%"))
-    if vegetarian:
-        query = query.where(
-            select(Dish.id)
-            .where(
-                Dish.restaurant_id == Restaurant.id,
-                Dish.veg_type == "veg",
-                Dish.available.is_(True),
-                not_(cast(Dish.allergens, JSONB).contains(["egg"])),
-            )
-            .exists()
-        )
     if minimum_rating is not None:
         query = query.where(Restaurant.rating >= minimum_rating)
     if max_delivery_fee is not None:
@@ -222,31 +269,38 @@ def list_restaurants(
     if is_open is not None:
         query = query.where(Restaurant.is_open.is_(is_open))
 
-    if max_delivery_eta is None:
-        total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
-        restaurants = list(
-            db.scalars(
-                query.order_by(Restaurant.city, Restaurant.name)
-                .offset(offset)
-                .limit(limit)
-            ).all()
+    candidates = list(
+        db.scalars(
+            query.order_by(Restaurant.city, Restaurant.name, Restaurant.id)
+        ).all()
+    )
+    dishes_by_restaurant = _compatible_available_dishes(
+        db, candidates, user.diet, excluded_allergens
+    )
+    centres: dict[str, tuple[float, float]] = {}
+    matched: list[Restaurant] = []
+    eta_by_restaurant: dict[UUID, int] = {}
+    for restaurant in candidates:
+        dishes = dishes_by_restaurant.get(restaurant.id, [])
+        if vegetarian:
+            dishes = [
+                dish
+                for dish in dishes
+                if dish_is_compatible(dish, "veg", excluded_allergens)
+            ]
+        if not dishes:
+            continue
+        estimated_eta = min(
+            _dish_eta_minutes(db, dish, centres) for dish in dishes
         )
-    else:
-        candidates = list(
-            db.scalars(query.order_by(Restaurant.city, Restaurant.name)).all()
-        )
-        matched = [
-            restaurant
-            for restaurant, response in zip(
-                candidates, _restaurant_responses(db, candidates), strict=True
-            )
-            if response.estimated_delivery_minutes is not None
-            and response.estimated_delivery_minutes <= max_delivery_eta
-        ]
-        total = len(matched)
-        restaurants = matched[offset : offset + limit]
+        if max_delivery_eta is not None and estimated_eta > max_delivery_eta:
+            continue
+        matched.append(restaurant)
+        eta_by_restaurant[restaurant.id] = estimated_eta
+    total = len(matched)
+    restaurants = matched[offset : offset + limit]
     return RestaurantListResponse(
-        items=_restaurant_responses(db, restaurants),
+        items=_restaurant_responses(db, restaurants, eta_by_restaurant),
         total=total,
         offset=offset,
         limit=limit,
@@ -264,6 +318,7 @@ def list_menu(
     db: Session,
     restaurant_id: UUID | str,
     *,
+    user_id: UUID,
     category: str | None,
     vegetarian: bool | None,
     min_price: Decimal | None,
@@ -272,9 +327,9 @@ def list_menu(
     available: bool | None,
     offset: int,
     limit: int,
-    diet: str | None = None,
-    excluded_allergens: list[str] | None = None,
+    exclude_allergens: list[str] | None = None,
 ) -> MenuResponse:
+    user, saved_restrictions = _catalog_context(db, user_id)
     restaurant = _find_restaurant(db, restaurant_id)
     if restaurant is None:
         raise HTTPException(status_code=404, detail="Restaurant not found.")
@@ -289,16 +344,21 @@ def list_menu(
         query = query.where(Dish.price <= max_price)
     if search:
         query = query.where(Dish.name.ilike(f"%{search.strip()}%"))
-    if available is not None:
-        query = query.where(Dish.available.is_(available))
+    query = query.where(Dish.available.is_(True if available is None else available))
     candidates = db.scalars(
         query.order_by(Dish.name).options(selectinload(Dish.restaurant))
     ).all()
-    restrictions = normalize_requested_allergens(excluded_allergens or [])
+    restrictions = normalize_requested_allergens(
+        [*saved_restrictions, *(exclude_allergens or [])]
+    )
     compatible = [
         dish
         for dish in candidates
-        if dish_is_compatible(dish, diet or "nonveg", restrictions)
+        if dish_is_compatible(dish, user.diet, restrictions)
+        and (
+            not vegetarian
+            or dish_is_compatible(dish, "veg", restrictions)
+        )
     ]
     total = len(compatible)
     dishes = compatible[offset : offset + limit]
@@ -312,7 +372,10 @@ def list_menu(
     )
 
 
-def get_dish(db: Session, dish_id: UUID | str) -> DishResponse:
+def get_dish(
+    db: Session, dish_id: UUID | str, *, user_id: UUID
+) -> DishResponse:
+    _catalog_context(db, user_id)
     dish = _find_dish(db, dish_id)
     if dish is None:
         raise HTTPException(status_code=404, detail="Dish not found.")
@@ -322,6 +385,7 @@ def get_dish(db: Session, dish_id: UUID | str) -> DishResponse:
 def search_restaurants_with_dishes(
     db: Session,
     *,
+    user_id: UUID,
     city: str,
     cuisine: str | None,
     vegetarian: bool | None,
@@ -333,13 +397,12 @@ def search_restaurants_with_dishes(
     search: str | None,
     is_open: bool,
     exclude_allergens: list[str] | None,
-    diet: str,
-    profile_allergens: list[str],
     offset: int,
     limit: int,
 ) -> MCPRestaurantSearchResponse:
+    user, saved_restrictions = _catalog_context(db, user_id)
     restrictions = normalize_requested_allergens(
-        [*(profile_allergens or []), *(exclude_allergens or [])]
+        [*saved_restrictions, *(exclude_allergens or [])]
     )
     query = select(Restaurant).where(
         func.lower(Restaurant.city) == city.strip().lower(),
@@ -352,7 +415,9 @@ def search_restaurants_with_dishes(
     if search:
         query = query.where(Restaurant.name.ilike(f"%{search.strip()}%"))
     restaurants = db.scalars(
-        query.order_by(Restaurant.name).options(selectinload(Restaurant.dishes))
+        query.order_by(Restaurant.name, Restaurant.id).options(
+            selectinload(Restaurant.dishes)
+        )
     ).all()
     centres: dict[str, tuple[float, float]] = {}
     matches: list[MCPRestaurantHit] = []
@@ -361,11 +426,13 @@ def search_restaurants_with_dishes(
         for dish in restaurant.dishes:
             if not dish.available:
                 continue
-            if vegetarian and dish.veg_type != "veg":
+            if vegetarian and not dish_is_compatible(
+                dish, "veg", restrictions
+            ):
                 continue
             if not dish_is_compatible(
                 dish,
-                diet,
+                user.diet,
                 restrictions,
             ):
                 continue

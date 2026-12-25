@@ -39,3 +39,22 @@ def add_unsupported_allergens(
                 .values(used_at=datetime.now(UTC))
             )
     return updated
+
+
+def clear_unsupported_allergens(db: Session, user_id: UUID) -> list[str]:
+    with db.begin():
+        user = db.scalar(select(User).where(User.id == user_id).with_for_update())
+        if user is None:
+            raise HTTPException(
+                status_code=401, detail="Authenticated user no longer exists."
+            )
+        user.unsupported_allergens = []
+        db.execute(
+            update(OrderPreviewConfirmation)
+            .where(
+                OrderPreviewConfirmation.user_id == user_id,
+                OrderPreviewConfirmation.used_at.is_(None),
+            )
+            .values(used_at=datetime.now(UTC))
+        )
+    return []

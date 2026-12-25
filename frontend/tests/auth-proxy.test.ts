@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
 import { POST as login } from "@/app/api/auth/login/route";
+import { POST as logout } from "@/app/api/auth/logout/route";
 import { POST as quickStart } from "@/app/api/eval/token/route";
 import { GET as getCart } from "@/app/api/cart/route";
 import { POST as addCartItem } from "@/app/api/cart/items/route";
@@ -9,6 +10,9 @@ import { GET as getOrder } from "@/app/api/orders/[orderId]/route";
 import { POST as cancelOrder } from "@/app/api/orders/[orderId]/cancel/route";
 import { GET as getOrders } from "@/app/api/orders/route";
 import { GET as getRestaurants } from "@/app/api/restaurants/route";
+import { DELETE as clearAllergenSafety } from "@/app/api/auth/allergen-safety/route";
+import { PENDING_ORDER_COOKIE } from "@/lib/server/order-confirmation";
+import { GET as getRestaurantMenu } from "@/app/api/restaurants/[restaurantId]/menu/route";
 import { SESSION_COOKIE } from "@/lib/server/backend-proxy";
 import {
   isUuid,
@@ -125,6 +129,64 @@ describe("same-origin backend routes", () => {
     expect(cookie?.path).toBe("/");
   });
 
+  it("preserves the rate-limit status and retry delay from the backend", async () => {
+    vi.stubEnv("APP_ORIGIN", "http://localhost:3000");
+    vi.stubEnv("BACKEND_URL", "http://backend.test");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        Response.json(
+          { detail: "Too many requests. Please try again later." },
+          { status: 429, headers: { "Retry-After": "900" } },
+        ),
+      ),
+    );
+
+    const response = await login(
+      request("/api/auth/login", {
+        method: "POST",
+        origin: "http://localhost:3000",
+        body: { email: "person@example.com", password: "password123" },
+      }),
+    );
+
+    expect(response.status).toBe(429);
+    expect(response.headers.get("retry-after")).toBe("900");
+    expect(await response.json()).toEqual({
+      detail: "Too many requests. Please try again later.",
+    });
+  });
+
+  it("clears both session and pending order cookies during logout", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("APP_ORIGIN", "http://localhost:3000");
+
+    const response = await logout(
+      request("/api/auth/logout", {
+        method: "POST",
+        origin: "http://localhost:3000",
+        cookie: `${SESSION_COOKIE}=session-token; ${PENDING_ORDER_COOKIE}=pending-cookie`,
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    const sessionCookie = response.cookies.get(SESSION_COOKIE);
+    expect(sessionCookie?.value).toBe("");
+    expect(sessionCookie?.maxAge).toBe(0);
+    expect(sessionCookie?.httpOnly).toBe(true);
+    expect(sessionCookie?.secure).toBe(true);
+    expect(sessionCookie?.sameSite).toBe("lax");
+    expect(sessionCookie?.path).toBe("/");
+
+    const pendingCookie = response.cookies.get(PENDING_ORDER_COOKIE);
+    expect(pendingCookie?.value).toBe("");
+    expect(pendingCookie?.maxAge).toBe(0);
+    expect(pendingCookie?.httpOnly).toBe(true);
+    expect(pendingCookie?.secure).toBe(true);
+    expect(pendingCookie?.sameSite).toBe("strict");
+    expect(pendingCookie?.path).toBe("/api");
+  });
+
   it.each(["http://localhost:3000", "http://127.0.0.1:3000"])(
     "allows the configured local quick-start origin %s",
     async (origin) => {
@@ -209,13 +271,15 @@ describe("same-origin backend routes", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("allows public GET requests without Origin and does not forward a mutation", async () => {
+  it("requires a session for restaurant discovery and forwards its bearer token", async () => {
     vi.stubEnv("BACKEND_URL", "http://backend.test");
     const fetchMock = vi.fn().mockResolvedValue(Response.json({ items: [] }));
     vi.stubGlobal("fetch", fetchMock);
 
     const response = await getRestaurants(
-      request("/api/restaurants?city=Pune"),
+      request("/api/restaurants?city=Pune", {
+        cookie: `${SESSION_COOKIE}=session-token`,
+      }),
     );
 
     expect(response.status).toBe(200);
@@ -227,7 +291,80 @@ describe("same-origin backend routes", () => {
     expect(url.search).toBe("?city=Pune");
     expect(options.method).toBe("GET");
     expect(options.body).toBeUndefined();
-    expect(new Headers(options.headers).has("authorization")).toBe(false);
+    expect(new Headers(options.headers).get("authorization")).toBe(
+      "Bearer session-token",
+    );
+  });
+
+  it("forwards the session to the menu proxy so backend restrictions apply", async () => {
+    vi.stubEnv("BACKEND_URL", "http://backend.test");
+    const restaurantId = "00000000-0000-4000-8000-000000000001";
+    const filteredMenu = {
+      items: [{ id: "safe-dish", allergens: [] }],
+      total: 1,
+      offset: 0,
+      limit: 50,
+    };
+    const fetchMock = vi.fn().mockResolvedValue(Response.json(filteredMenu));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await getRestaurantMenu(
+      request(`/api/restaurants/${restaurantId}/menu?vegetarian=true`, {
+        cookie: `${SESSION_COOKIE}=session-token`,
+      }),
+      { params: Promise.resolve({ restaurantId }) },
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(filteredMenu);
+    const [url, options] = fetchMock.mock.calls[0] as [URL, RequestInit];
+    expect(url.pathname).toBe(`/api/restaurants/${restaurantId}/menu`);
+    expect(url.search).toBe("?vegetarian=true");
+    expect(new Headers(options.headers).get("authorization")).toBe(
+      "Bearer session-token",
+    );
+  });
+
+  it("requires a trusted origin and authenticated session to clear the unsupported-allergen block", async () => {
+    vi.stubEnv("APP_ORIGIN", "http://localhost:3000");
+    vi.stubEnv("BACKEND_URL", "http://backend.test");
+    const fetchMock = vi.fn().mockResolvedValue(
+      Response.json({ unsupported_allergens: [], blocked: false }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const missingSession = await clearAllergenSafety(
+      request("/api/auth/allergen-safety", {
+        method: "DELETE",
+        origin: "http://localhost:3000",
+      }),
+    );
+    const untrustedOrigin = await clearAllergenSafety(
+      request("/api/auth/allergen-safety", {
+        method: "DELETE",
+        origin: "https://attacker.example",
+        cookie: `${SESSION_COOKIE}=session-token`,
+      }),
+    );
+    const cleared = await clearAllergenSafety(
+      request("/api/auth/allergen-safety", {
+        method: "DELETE",
+        origin: "http://localhost:3000",
+        cookie: `${SESSION_COOKIE}=session-token`,
+      }),
+    );
+
+    expect(missingSession.status).toBe(401);
+    expect(untrustedOrigin.status).toBe(403);
+    expect(cleared.status).toBe(200);
+    expect(cleared.cookies.get(PENDING_ORDER_COOKIE)?.maxAge).toBe(0);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const [url, options] = fetchMock.mock.calls[0] as [URL, RequestInit];
+    expect(url.pathname).toBe("/api/auth/allergen-safety");
+    expect(options.method).toBe("DELETE");
+    expect(new Headers(options.headers).get("authorization")).toBe(
+      "Bearer session-token",
+    );
   });
 
   it("does not relay backend 5xx details to the browser", async () => {

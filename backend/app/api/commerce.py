@@ -33,6 +33,7 @@ CurrentUserId = Annotated[UUID, Depends(get_authenticated_user_id)]
 @router.get("/api/restaurants", response_model=RestaurantListResponse)
 def read_restaurants(
     db: DbSession,
+    user_id: CurrentUserId,
     city: str | None = None,
     cuisine: str | None = None,
     vegetarian: bool | None = None,
@@ -46,6 +47,7 @@ def read_restaurants(
 ) -> RestaurantListResponse:
     return commerce.list_restaurants(
         db,
+        user_id=user_id,
         city=city,
         cuisine=cuisine,
         vegetarian=vegetarian,
@@ -71,19 +73,29 @@ def read_restaurant(restaurant_id: str, db: DbSession) -> RestaurantResponse:
 def read_menu(
     restaurant_id: str,
     db: DbSession,
+    user_id: CurrentUserId,
     category: str | None = None,
     vegetarian: bool | None = None,
     min_price: Annotated[Decimal | None, Query(ge=0)] = None,
     max_price: Annotated[Decimal | None, Query(ge=0)] = None,
     search: str | None = None,
     exclude_allergens: Annotated[list[str] | None, Query()] = None,
-    available: bool | None = None,
+    available: Annotated[
+        bool | None,
+        Query(
+            description=(
+                "Defaults to available dishes only. Set false to explicitly include "
+                "unavailable dishes."
+            )
+        ),
+    ] = None,
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
 ) -> MenuResponse:
     return commerce.list_menu(
         db,
         restaurant_id,
+        user_id=user_id,
         category=category,
         vegetarian=vegetarian,
         min_price=min_price,
@@ -92,13 +104,15 @@ def read_menu(
         available=available,
         offset=offset,
         limit=limit,
-        excluded_allergens=exclude_allergens,
+        exclude_allergens=exclude_allergens,
     )
 
 
 @router.get("/api/dishes/{dish_id}", response_model=DishResponse)
-def read_dish(dish_id: str, db: DbSession) -> DishResponse:
-    return commerce.get_dish(db, dish_id)
+def read_dish(
+    dish_id: str, db: DbSession, user_id: CurrentUserId
+) -> DishResponse:
+    return commerce.get_dish(db, dish_id, user_id=user_id)
 
 
 @router.get("/api/cart", response_model=CartResponse)

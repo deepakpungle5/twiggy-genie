@@ -1,15 +1,17 @@
 from decimal import Decimal
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 import anyio
 from fastapi import HTTPException
+from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from pydantic import Field
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import CallToolResult, TextContent
 
 from app.core.config import settings
 from app.core.database import DatabaseConfigurationError, get_session_factory
@@ -122,6 +124,7 @@ async def search_restaurants(
         requested_city = city.strip() if city and city.strip() else user.city
         return commerce.search_restaurants_with_dishes(
             db,
+            user_id=user_id,
             city=requested_city,
             cuisine=cuisine,
             vegetarian=vegetarian,
@@ -135,8 +138,6 @@ async def search_restaurants(
             search=search,
             is_open=is_open,
             exclude_allergens=exclude_allergens,
-            diet=user.diet,
-            profile_allergens=user.allergens,
             offset=offset,
             limit=limit,
         )
@@ -147,7 +148,8 @@ async def search_restaurants(
 @mcp_server.tool(
     description=(
         "Retrieve actual current menu records for a UUID or dataset restaurant ID. "
-        "Unavailable dishes are excluded by default; the authenticated user's diet and "
+        "Unavailable dishes are always excluded; unlike the REST menu, this tool does "
+        "not expose unavailable-dish inventory. The authenticated user's diet and "
         "allergen profile is always applied."
     )
 )
@@ -171,6 +173,7 @@ async def get_menu(
         return commerce.list_menu(
             db,
             restaurant_id,
+            user_id=user_id,
             category=category,
             vegetarian=dietary_vegetarian,
             min_price=Decimal(str(min_price)) if min_price is not None else None,
@@ -179,8 +182,7 @@ async def get_menu(
             available=True,
             offset=offset,
             limit=limit,
-            diet=user.diet,
-            excluded_allergens=[*(user.allergens or []), *(exclude_allergens or [])],
+            exclude_allergens=exclude_allergens,
         )
 
     return await _run_tool(operation)
@@ -207,7 +209,9 @@ async def add_to_cart(
     def operation(db: Session) -> MCPCartResponse:
         if dish_id is not None and restaurant_id is not None:
             restaurant = commerce.get_restaurant(db, restaurant_id)
-            dish: DishResponse = commerce.get_dish(db, dish_id)
+            dish: DishResponse = commerce.get_dish(
+                db, dish_id, user_id=user_id
+            )
             if dish.restaurant_id != restaurant.id:
                 raise ToolError("Dish does not belong to the requested restaurant.")
         commerce.update_cart(
@@ -311,6 +315,39 @@ async def cancel_order(order_id: UUID) -> OrderResponse:
     """Cancel an eligible persisted order."""
     user_id = _current_user_id()
     return await _run_tool(lambda db: commerce.cancel_order(db, user_id, order_id))
+
+
+async def _reject_unknown_tool_arguments(
+    ctx: ServerRequestContext[Any, Any], call_next: CallNext
+) -> HandlerResult:
+    if ctx.method == "tools/call" and isinstance(ctx.params, dict):
+        name = ctx.params.get("name")
+        arguments = ctx.params.get("arguments")
+        if isinstance(name, str) and isinstance(arguments, dict):
+            tool = next(
+                (tool for tool in await mcp_server.list_tools() if tool.name == name),
+                None,
+            )
+            if tool is not None:
+                properties = tool.input_schema.get("properties", {})
+                if isinstance(properties, dict):
+                    unexpected = sorted(arguments.keys() - properties.keys())
+                    if unexpected:
+                        return CallToolResult(
+                            content=[
+                                TextContent(
+                                    text=(
+                                        "Unexpected tool argument(s): "
+                                        f"{', '.join(unexpected)}."
+                                    )
+                                )
+                            ],
+                            is_error=True,
+                        )
+    return await call_next(ctx)
+
+
+mcp_server.middleware.append(_reject_unknown_tool_arguments)
 
 
 def create_streamable_http_app():

@@ -1,9 +1,14 @@
+from app.core.testing_database import create_test_engine
 from app.core.database import create_database_schema
 import app.models
 
 
 def main() -> None:
-    create_database_schema()
+    engine = create_test_engine()
+    try:
+        create_database_schema(engine)
+    finally:
+        engine.dispose()
     print("Database tables created.")
 
 

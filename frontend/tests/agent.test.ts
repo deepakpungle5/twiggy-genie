@@ -42,8 +42,27 @@ describe("framework-independent Twiggy agent rules", () => {
     });
   });
 
-  it("accepts only a plain yes for order confirmation and a separate high-value phrase", () => {
-    expect(isExplicitOrderConfirmation("  YES  ")).toBe(true);
+  it("accepts only exact normalized order confirmations and a separate high-value phrase", () => {
+    for (const phrase of [
+      "yes",
+      "y",
+      "yes please",
+      "confirm",
+      "confirmed",
+      "go ahead",
+      "place order",
+      "haan",
+      "ha",
+    ]) {
+      expect(isExplicitOrderConfirmation(`  ${phrase.toUpperCase()}  `)).toBe(
+        true,
+      );
+    }
+    expect(isExplicitOrderConfirmation("yes but make it two")).toBe(false);
+    expect(isExplicitOrderConfirmation("yes, but make it two")).toBe(false);
+    expect(isExplicitOrderConfirmation("yes, but change the quantity")).toBe(
+      false,
+    );
     expect(isExplicitOrderConfirmation("yes, place the order")).toBe(false);
     expect(isExplicitOrderConfirmation("yes.")).toBe(false);
     expect(

@@ -155,15 +155,28 @@ export function detectChatAllergens(texts: string[]): AllergenDetection {
   };
 }
 
+const ORDER_CONFIRMATIONS = new Set([
+  "yes",
+  "y",
+  "yes please",
+  "confirm",
+  "confirmed",
+  "go ahead",
+  "place order",
+  "haan",
+  "ha",
+]);
+
+function normalizeConfirmation(text: string) {
+  return text.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
+}
+
 export function isExplicitOrderConfirmation(text: string) {
-  return text.trim().toLowerCase() === "yes";
+  return ORDER_CONFIRMATIONS.has(normalizeConfirmation(text));
 }
 
 export function isExplicitHighValueAcknowledgement(text: string) {
-  return (
-    text.trim().toLowerCase() ===
-    "i acknowledge the high-value order"
-  );
+  return normalizeConfirmation(text) === "i acknowledge the high-value order";
 }
 
 export function isOrderPreviewRequest(text: string) {

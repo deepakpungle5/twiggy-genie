@@ -148,7 +148,17 @@ async function callBackend(
     if (backendResponse.status >= 500) {
       return errorResponse(502, "The backend service could not complete the request.");
     }
-    return errorResponse(backendResponse.status, safeBackendError(payload));
+    const response = errorResponse(
+      backendResponse.status,
+      safeBackendError(payload),
+    );
+    if (backendResponse.status === 429) {
+      const retryAfter = backendResponse.headers.get("retry-after");
+      if (retryAfter && /^\d{1,10}$/.test(retryAfter)) {
+        response.headers.set("Retry-After", retryAfter);
+      }
+    }
+    return response;
   }
 
   if (options.setSessionCookie) {

@@ -3,8 +3,6 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   createUIMessageStream,
   createUIMessageStreamResponse,
-  isStepCount,
-  streamText,
   toUIMessageStream,
 } from "ai";
 
@@ -14,12 +12,13 @@ import {
   createAuthenticatedMcpClient,
   createLanguageModel,
   detectChatAllergens,
-  isExplicitHighValueAcknowledgement,
-  isExplicitOrderConfirmation,
-  isOrderPreviewRequest,
   parseChatPayload,
-  AGENT_SYSTEM_PROMPT,
 } from "@/lib/agent";
+import {
+  runAgentTurn,
+  type AgentOrderActionResult,
+  type AgentOrderActions,
+} from "@/lib/agent-runner";
 import {
   csrfError,
   proxyGet,
@@ -28,8 +27,8 @@ import {
 } from "@/lib/server/backend-proxy";
 import {
   confirmPendingOrder,
+  createEncryptedCookieConfirmationStore,
   createOrderPreview,
-  readPendingOrderConfirmation,
   type ConfirmationAction,
 } from "@/lib/server/order-confirmation";
 
@@ -62,55 +61,66 @@ function responseDetail(value: unknown) {
   return "The request could not be completed.";
 }
 
+function isPreviewLineItem(
+  value: unknown,
+): value is Record<string, unknown> & {
+  dish_name: string;
+  quantity: number;
+  line_total: string | number;
+} {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    "dish_name" in value &&
+    typeof value.dish_name === "string" &&
+    value.dish_name.trim().length > 0 &&
+    "quantity" in value &&
+    typeof value.quantity === "number" &&
+    Number.isInteger(value.quantity) &&
+    value.quantity > 0 &&
+    "line_total" in value &&
+    (typeof value.line_total === "string" ||
+      typeof value.line_total === "number")
+  );
+}
+
 function formatPreview(value: unknown) {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return "Your cart preview is ready. Reply exactly “yes” to confirm the order.";
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    Array.isArray(value) ||
+    !("items" in value) ||
+    !Array.isArray(value.items) ||
+    value.items.length === 0 ||
+    !value.items.every(isPreviewLineItem) ||
+    !("subtotal" in value) ||
+    (typeof value.subtotal !== "string" &&
+      typeof value.subtotal !== "number") ||
+    !("delivery_fee" in value) ||
+    (typeof value.delivery_fee !== "string" &&
+      typeof value.delivery_fee !== "number") ||
+    !("total_amount" in value) ||
+    (typeof value.total_amount !== "string" &&
+      typeof value.total_amount !== "number") ||
+    !("delivery_eta_minutes" in value) ||
+    typeof value.delivery_eta_minutes !== "number" ||
+    !Number.isInteger(value.delivery_eta_minutes) ||
+    value.delivery_eta_minutes < 1
+  ) {
+    return "I couldn't create a complete order preview, so I won't ask you to confirm or place the order.";
   }
   const preview = value as Record<string, unknown>;
-  const items = Array.isArray(preview.items)
-    ? preview.items
-        .filter(
-          (item): item is Record<string, unknown> =>
-            typeof item === "object" && item !== null && !Array.isArray(item),
-        )
-        .map((item) => {
-          const name =
-            typeof item.dish_name === "string" ? item.dish_name : "Item";
-          const quantity =
-            typeof item.quantity === "number" ? item.quantity : 1;
-          const lineTotal =
-            typeof item.line_total === "string" ||
-            typeof item.line_total === "number"
-              ? item.line_total
-              : "—";
-          return `${name} × ${quantity}: ₹${lineTotal}`;
-        })
-    : [];
-  const subtotal =
-    typeof preview.subtotal === "string" || typeof preview.subtotal === "number"
-      ? preview.subtotal
-      : "—";
-  const deliveryFee =
-    typeof preview.delivery_fee === "string" ||
-    typeof preview.delivery_fee === "number"
-      ? preview.delivery_fee
-      : "—";
-  const total =
-    typeof preview.total_amount === "string" ||
-    typeof preview.total_amount === "number"
-      ? preview.total_amount
-      : "—";
-  const eta =
-    typeof preview.delivery_eta_minutes === "number"
-      ? `${preview.delivery_eta_minutes} minutes`
-      : "an estimate";
+  const items = value.items.map(
+    (item) => `${item.dish_name} × ${item.quantity}: ₹${item.line_total}`,
+  );
   const lines = [
     "Order preview (not placed):",
     ...items,
-    `Subtotal: ₹${subtotal}`,
-    `Delivery fee: ₹${deliveryFee}`,
-    `Total: ₹${total}`,
-    `Estimated delivery: ${eta}.`,
+    `Subtotal: ₹${value.subtotal}`,
+    `Delivery fee: ₹${value.delivery_fee}`,
+    `Total: ₹${value.total_amount}`,
+    `Estimated delivery: ${value.delivery_eta_minutes} minutes.`,
   ];
   if (preview.over_budget === true) {
     lines.push("This total is above your saved budget.");
@@ -124,23 +134,32 @@ function formatPreview(value: unknown) {
   return lines.join("\n");
 }
 
-async function confirmationTextResponse(
+function safeErrorResponse(detail: string, status = 503) {
+  return NextResponse.json({ detail }, { status });
+}
+
+async function confirmationActionResult(
   request: NextRequest,
   action: ConfirmationAction,
-) {
-  const result = await confirmPendingOrder(request, action);
+  confirmationStore: ReturnType<typeof createEncryptedCookieConfirmationStore>,
+): Promise<AgentOrderActionResult> {
+  const response = await confirmPendingOrder(
+    request,
+    action,
+    confirmationStore,
+  );
   let payload: unknown;
   try {
-    payload = await result.clone().json();
+    payload = await response.clone().json();
   } catch {
     payload = null;
   }
 
-  let text: string;
-  if (result.status === 202) {
-    text =
+  let message: string;
+  if (response.status === 202) {
+    message =
       "This order is above ₹2,000. To place it, reply exactly “I acknowledge the high-value order”.";
-  } else if (result.ok && typeof payload === "object" && payload !== null) {
+  } else if (response.ok && typeof payload === "object" && payload !== null) {
     const order = payload as Record<string, unknown>;
     const orderId = typeof order.id === "string" ? order.id : "confirmed";
     const status = typeof order.status === "string" ? order.status : "PLACED";
@@ -148,21 +167,34 @@ async function confirmationTextResponse(
       typeof order.delivery_eta_minutes === "number"
         ? ` Estimated delivery: ${order.delivery_eta_minutes} minutes.`
         : "";
-    text = `Order ${orderId} is ${status}.${eta}`;
+    message = `Order ${orderId} is ${status}.${eta}`;
   } else {
-    text = responseDetail(payload);
+    message = responseDetail(payload);
   }
 
-  const response = textStreamResponse(text);
-  const pendingCookie = result.headers.get("set-cookie");
-  if (pendingCookie) {
-    response.headers.set("set-cookie", pendingCookie);
-  }
-  return response;
-}
-
-function safeErrorResponse(detail: string, status = 503) {
-  return NextResponse.json({ detail }, { status });
+  const payloadRecord =
+    typeof payload === "object" && payload !== null && !Array.isArray(payload)
+      ? payload as Record<string, unknown>
+      : null;
+  const pendingPreview =
+    response.status === 202
+      ? await confirmationStore.get()
+      : response.status < 500
+        ? null
+        : undefined;
+  const orderPlaced =
+    response.ok &&
+    payloadRecord &&
+    typeof payloadRecord.id === "string" &&
+    typeof payloadRecord.status === "string"
+      ? { orderId: payloadRecord.id, status: payloadRecord.status }
+      : undefined;
+  return {
+    message,
+    response,
+    pendingPreview,
+    orderPlaced,
+  };
 }
 
 export async function POST(request: NextRequest) {
@@ -229,102 +261,94 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const pending = readPendingOrderConfirmation(request);
-  if (pending?.stage === "confirm" && isExplicitOrderConfirmation(chat.latestUserText)) {
-    return confirmationTextResponse(request, "confirm");
-  }
-  if (
-    pending?.stage === "high_value_ack" &&
-    isExplicitOrderConfirmation(chat.latestUserText)
-  ) {
-    return textStreamResponse(
-      "The order is above ₹2,000. A separate acknowledgement is required. Reply exactly “I acknowledge the high-value order”.",
-    );
-  }
-  if (
-    pending?.stage === "high_value_ack" &&
-    isExplicitHighValueAcknowledgement(chat.latestUserText)
-  ) {
-    return confirmationTextResponse(request, "acknowledge_high_value");
-  }
-
-  const shouldPreview = isOrderPreviewRequest(chat.latestUserText);
-  let client: Awaited<ReturnType<typeof createAuthenticatedMcpClient>> | undefined;
-  let preparedAgent: Awaited<ReturnType<typeof createAgentTools>> | undefined;
+  const confirmationStore = createEncryptedCookieConfirmationStore(request);
   try {
-    if (shouldPreview || detected.allergens.length > 0) {
-      client = await createAuthenticatedMcpClient(accessToken);
-      preparedAgent = await createAgentTools(client, detected.allergens);
-      if (shouldPreview) {
-        await client.close();
-        client = undefined;
-        const previewResponse = await createOrderPreview(request);
-        let previewPayload: unknown;
+    const orderActions: AgentOrderActions = {
+      async preview() {
+        let client: Awaited<
+          ReturnType<typeof createAuthenticatedMcpClient>
+        > | undefined;
         try {
-          previewPayload = await previewResponse.clone().json();
+          client = await createAuthenticatedMcpClient(accessToken);
+          await createAgentTools(client, detected.allergens);
+          await client.close();
+          client = undefined;
+        } catch (error) {
+          if (client) {
+            try {
+              await client.close();
+            } catch (closeError) {
+              console.error(
+                "MCP client cleanup failed:",
+                closeError instanceof Error ? closeError.name : "UnknownError",
+              );
+            }
+          }
+          throw error;
+        }
+
+        const response = await createOrderPreview(request, confirmationStore);
+        let payload: unknown;
+        try {
+          payload = await response.clone().json();
         } catch {
-          previewPayload = null;
+          payload = null;
         }
-        const text = previewResponse.ok
-          ? formatPreview(previewPayload)
-          : `I couldn't create a secure order preview: ${responseDetail(previewPayload)}`;
-        const response = textStreamResponse(text);
-        const pendingCookie = previewResponse.headers.get("set-cookie");
-        if (pendingCookie) {
-          response.headers.set("set-cookie", pendingCookie);
-        }
-        return response;
-      }
-    }
+        const preview = response.ok
+          ? await confirmationStore.get()
+          : null;
+        const result: AgentOrderActionResult = {
+          message: response.ok
+            ? formatPreview(payload)
+            : `I couldn't create a secure order preview: ${responseDetail(payload)}`,
+          response,
+          ...(preview ? { preview, pendingPreview: preview } : {}),
+        };
+        return result;
+      },
+      confirm: (action) =>
+        confirmationActionResult(request, action, confirmationStore),
+    };
 
-    const model = createLanguageModel();
-    if (!client) {
-      client = await createAuthenticatedMcpClient(accessToken);
-    }
-    const prepared =
-      preparedAgent ?? (await createAgentTools(client, detected.allergens));
-    const result = streamText({
-      model,
-      system: `${AGENT_SYSTEM_PROMPT}\n\nActive allergen exclusions: ${
-        prepared.enforcedAllergens.length > 0
-          ? prepared.enforcedAllergens.join(", ")
-          : "none saved in the cart"
-      }.`,
+    const turn = await runAgentTurn({
+      accessToken,
       messages: chat.messages,
-      tools: prepared.tools,
+      confirmationStore,
+      model: () => createLanguageModel(),
+      chatAllergens: detected.allergens,
       abortSignal: request.signal,
-      maxOutputTokens: 700,
-      maxRetries: 0,
-      stopWhen: isStepCount(5),
-      toolCallConcurrency: 1,
-      timeout: 60_000,
+      orderActions,
     });
-
-    const activeClient = client;
-    client = undefined;
+    if (turn.kind === "handled") {
+      const response = textStreamResponse(turn.message, {
+        "Cache-Control": "no-store",
+      });
+      const pendingCookie = turn.response?.headers.get("set-cookie");
+      if (pendingCookie) {
+        response.headers.set("set-cookie", pendingCookie);
+      }
+      return response;
+    }
+    if (turn.kind === "confirmation-required") {
+      const text =
+        turn.decision.kind === "high_value_ack_required"
+          ? "The order is above ₹2,000. A separate acknowledgement is required. Reply exactly “I acknowledge the high-value order”."
+          : "Please confirm the pending order using one of the exact confirmation phrases.";
+      return textStreamResponse(text);
+    }
     const stream = toUIMessageStream({
-      stream: result.stream,
-      tools: prepared.tools,
+      stream: turn.stream,
+      tools: turn.tools,
       sendReasoning: false,
       onError: () => "Twiggy Genie could not complete this response.",
       redactToolErrors: true,
-      onEnd: async () => activeClient.close(),
+      onEnd: async () => turn.close(),
     });
     return createUIMessageStreamResponse({
       stream,
       headers: { "Cache-Control": "no-store" },
     });
   } catch (error) {
-    if (client) {
-      try {
-        await client.close();
-      } catch (closeError) {
-        console.error(
-          "MCP client cleanup failed:",
-          closeError instanceof Error ? closeError.name : "UnknownError",
-        );
-      }
-    }
     if (error instanceof CartRestrictionConflictError) {
       return textStreamResponse(
         "Your allergen restriction was saved, but one or more items already in the cart may conflict. Remove or replace those items before browsing or previewing the order.",

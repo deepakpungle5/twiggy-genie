@@ -1,4 +1,5 @@
 import csv
+import hashlib
 from decimal import Decimal
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -7,7 +8,7 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi.testclient import TestClient
 from fastapi import HTTPException
-from sqlalchemy import delete, event, select
+from sqlalchemy import delete, event, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -15,8 +16,18 @@ from app.core.database import create_database_schema, get_engine
 from app.core.config import settings
 from app.core.security import create_access_token
 from app.main import app
-from app.models import Cart, CartItem, Dish, Order, OrderItem, Restaurant, User
+from app.models import (
+    Cart,
+    CartItem,
+    Dish,
+    Order,
+    OrderItem,
+    OrderPreviewConfirmation,
+    Restaurant,
+    User,
+)
 from app.services.commerce import (
+    _restaurant_responses,
     cancel_order,
     derive_order_status,
     get_order,
@@ -164,6 +175,7 @@ def test_restaurant_search_city_cuisine_vegetarian_rating_and_paging(
 ) -> None:
     response = client.get(
         "/api/restaurants",
+        headers=_auth(commerce_data),
         params={
             "city": "Pune",
             "cuisine": "south indian",
@@ -180,7 +192,11 @@ def test_restaurant_search_city_cuisine_vegetarian_rating_and_paging(
     assert all(item["city"] == "Pune" for item in body["items"])
     assert any(item["id"] == str(commerce_data["restaurant_id"]) for item in body["items"])
 
-    elsewhere = client.get("/api/restaurants", params={"city": "Mumbai"})
+    elsewhere = client.get(
+        "/api/restaurants",
+        headers=_auth(commerce_data),
+        params={"city": "Mumbai"},
+    )
     assert all(item["city"] == "Mumbai" for item in elsewhere.json()["items"])
 
 
@@ -192,6 +208,7 @@ def test_restaurant_detail_and_filter_options(
     assert response.json()["estimated_delivery_minutes"] is not None
     filtered = client.get(
         "/api/restaurants",
+        headers=_auth(commerce_data),
         params={
             "max_delivery_fee": "30",
             "max_delivery_eta": "40",
@@ -203,25 +220,478 @@ def test_restaurant_detail_and_filter_options(
     assert any(x["id"] == str(commerce_data["restaurant_id"]) for x in filtered.json()["items"])
 
 
+def test_restaurant_responses_use_precomputed_eta_without_querying_dishes(
+    commerce_data: dict[str, object],
+) -> None:
+    engine = commerce_data["engine"]
+    restaurant_id = commerce_data["restaurant_id"]
+    statements: list[str] = []
+
+    def record_statement(
+        connection, cursor, statement, parameters, context, executemany
+    ) -> None:
+        statements.append(statement)
+
+    with Session(engine) as db:
+        restaurant = db.get(Restaurant, restaurant_id)
+        assert restaurant is not None
+        event.listen(engine, "before_cursor_execute", record_statement)
+        try:
+            response = _restaurant_responses(
+                db, [restaurant], {restaurant.id: 17}
+            )[0]
+        finally:
+            event.remove(engine, "before_cursor_execute", record_statement)
+
+    assert statements == []
+    assert response.id == restaurant_id
+    assert response.name == f"Commerce test {commerce_data['user_id']}"
+    assert response.estimated_delivery_minutes == 17
+    assert response.delivery_fee == Decimal("0.00")
+
+
 def test_menu_filters_and_dish_lookup(
     client: TestClient, commerce_data: dict[str, object]
 ) -> None:
     restaurant_id = commerce_data["restaurant_id"]
     menu = client.get(
         f"/api/restaurants/{restaurant_id}/menu",
+        headers=_auth(commerce_data),
         params={"vegetarian": True, "min_price": 100, "search": "Dosa"},
     )
     assert menu.status_code == 200
     assert [item["name"] for item in menu.json()["items"]] == ["Test Masala Dosa"]
-    dish = client.get(f"/api/dishes/{commerce_data['dish_id']}")
+    dish = client.get(
+        f"/api/dishes/{commerce_data['dish_id']}",
+        headers=_auth(commerce_data),
+    )
     assert dish.status_code == 200
     assert dish.json()["price"] == "120.00"
-    assert client.get(f"/api/restaurants/{uuid4()}/menu").status_code == 404
+    assert (
+        client.get(
+            f"/api/restaurants/{uuid4()}/menu", headers=_auth(commerce_data)
+        ).status_code
+        == 404
+    )
     unsupported_allergen = client.get(
         f"/api/restaurants/{restaurant_id}/menu",
+        headers=_auth(commerce_data),
         params={"exclude_allergens": "sesame"},
     )
     assert unsupported_allergen.status_code == 422
+
+
+def test_dish_lookup_requires_auth_and_blocks_unsupported_allergens(
+    client: TestClient, commerce_data: dict[str, object]
+) -> None:
+    dish_url = f"/api/dishes/{commerce_data['dish_id']}"
+    assert client.get(dish_url).status_code == 401
+    assert client.get(dish_url, headers=_auth(commerce_data)).status_code == 200
+    assert client.get(
+        f"/api/dishes/{uuid4()}", headers=_auth(commerce_data)
+    ).status_code == 404
+
+    with Session(commerce_data["engine"]) as db:
+        user = db.get(User, commerce_data["user_id"])
+        assert user is not None
+        user.unsupported_allergens = ["sesame"]
+        db.commit()
+
+    assert client.get(dish_url, headers=_auth(commerce_data)).status_code == 409
+    cleared = client.delete("/api/auth/allergen-safety", headers=_auth(commerce_data))
+    assert cleared.status_code == 200
+    assert client.get(dish_url, headers=_auth(commerce_data)).status_code == 200
+
+
+def test_rest_menu_can_explicitly_include_unavailable_dishes(
+    client: TestClient, commerce_data: dict[str, object]
+) -> None:
+    unavailable_veg_dish = Dish(
+        restaurant_id=commerce_data["restaurant_id"],
+        name="Unavailable Veg Dish",
+        veg_type="veg",
+        jain_friendly=True,
+        spice_level=1,
+        allergens=[],
+        price=Decimal("75.00"),
+        prep_minutes=10,
+        available=False,
+    )
+    with Session(commerce_data["engine"]) as db:
+        db.add(unavailable_veg_dish)
+        db.commit()
+        unavailable_dish_id = unavailable_veg_dish.id
+
+    try:
+        menu_url = f"/api/restaurants/{commerce_data['restaurant_id']}/menu"
+        default_menu = client.get(menu_url, headers=_auth(commerce_data))
+        explicit_inventory = client.get(
+            menu_url,
+            headers=_auth(commerce_data),
+            params={"available": "false"},
+        )
+        assert default_menu.status_code == explicit_inventory.status_code == 200
+        assert str(unavailable_dish_id) not in {
+            item["id"] for item in default_menu.json()["items"]
+        }
+        assert str(unavailable_dish_id) in {
+            item["id"] for item in explicit_inventory.json()["items"]
+        }
+    finally:
+        with Session(commerce_data["engine"]) as db:
+            db.delete(db.get(Dish, unavailable_dish_id))
+            db.commit()
+
+
+@pytest.mark.parametrize(
+    ("diet", "vegetarian", "expected_keys"),
+    [
+        ("jain", True, {"jain_veg"}),
+        ("veg", None, {"jain_veg", "veg"}),
+        ("eggetarian", None, {"jain_veg", "veg", "egg"}),
+        ("nonveg", None, {"jain_veg", "veg", "egg", "nonveg"}),
+    ],
+)
+def test_rest_discovery_respects_profile_diet_and_vegetarian_filter(
+    client: TestClient,
+    commerce_data: dict[str, object],
+    dietary_catalog: dict[str, object],
+    diet: str,
+    vegetarian: bool | None,
+    expected_keys: set[str],
+) -> None:
+    restaurants = dietary_catalog["restaurants"]
+    dishes = dietary_catalog["dishes"]
+    assert isinstance(restaurants, dict)
+    assert isinstance(dishes, dict)
+    with Session(commerce_data["engine"]) as db:
+        user = db.get(User, commerce_data["user_id"])
+        assert user is not None
+        user.diet = diet
+        db.commit()
+
+    query = {
+        "city": "Pune",
+        "search": dietary_catalog["prefix"],
+    }
+    if vegetarian is not None:
+        query["vegetarian"] = vegetarian
+    restaurant_results = client.get(
+        "/api/restaurants", headers=_auth(commerce_data), params=query
+    )
+    assert restaurant_results.status_code == 200
+    expected_restaurant_ids = {
+        str(restaurants[key]) for key in expected_keys
+    }
+    assert {
+        item["id"] for item in restaurant_results.json()["items"]
+    } == expected_restaurant_ids
+
+    for key, restaurant_id in restaurants.items():
+        menu_params = {"vegetarian": vegetarian} if vegetarian is not None else {}
+        menu = client.get(
+            f"/api/restaurants/{restaurant_id}/menu",
+            headers=_auth(commerce_data),
+            params=menu_params,
+        )
+        assert menu.status_code == 200
+        expected_dish_ids = {str(dishes[key])} if key in expected_keys else set()
+        assert {item["id"] for item in menu.json()["items"]} == expected_dish_ids
+
+
+@pytest.mark.parametrize(
+    ("diet", "expected_keys"),
+    [
+        ("jain", {"jain_veg"}),
+        ("veg", {"jain_veg", "veg"}),
+        ("eggetarian", {"jain_veg", "veg", "egg"}),
+        ("nonveg", {"jain_veg", "veg", "egg", "nonveg"}),
+    ],
+)
+def test_rest_dietary_profiles_flow_from_discovery_through_order(
+    client: TestClient,
+    commerce_data: dict[str, object],
+    dietary_catalog: dict[str, object],
+    diet: str,
+    expected_keys: set[str],
+) -> None:
+    restaurants = dietary_catalog["restaurants"]
+    dishes = dietary_catalog["dishes"]
+    assert isinstance(restaurants, dict)
+    assert isinstance(dishes, dict)
+    with Session(commerce_data["engine"]) as db:
+        user = db.get(User, commerce_data["user_id"])
+        assert user is not None
+        user.diet = diet
+        db.commit()
+
+    headers = _auth(commerce_data)
+    profile = client.get("/api/auth/me", headers=headers)
+    assert profile.status_code == 200
+    assert profile.json()["diet"] == diet
+    search = client.get(
+        "/api/restaurants",
+        headers=headers,
+        params={"city": "Pune", "search": dietary_catalog["prefix"]},
+    )
+    expected_restaurants = {str(restaurants[key]) for key in expected_keys}
+    assert {row["id"] for row in search.json()["items"]} == expected_restaurants
+    for key, restaurant_id in restaurants.items():
+        menu = client.get(
+            f"/api/restaurants/{restaurant_id}/menu", headers=headers
+        )
+        expected_dishes = {str(dishes[key])} if key in expected_keys else set()
+        assert {row["id"] for row in menu.json()["items"]} == expected_dishes
+
+    for key in set(dishes) - expected_keys:
+        rejected = client.post(
+            "/api/cart/items",
+            headers=headers,
+            json={
+                "restaurant_id": str(restaurants[key]),
+                "dish_id": str(dishes[key]),
+                "quantity": 1,
+            },
+        )
+        assert rejected.status_code == 409
+        assert client.get("/api/cart", headers=headers).json()["items"] == []
+
+    selected_key = sorted(expected_keys)[0]
+    added = client.post(
+        "/api/cart/items",
+        headers=headers,
+        json={
+            "restaurant_id": str(restaurants[selected_key]),
+            "dish_id": str(dishes[selected_key]),
+            "quantity": 1,
+        },
+    )
+    assert added.status_code == 200
+    assert {item["dish_id"] for item in added.json()["items"]} == {
+        str(dishes[selected_key])
+    }
+    preview = client.post("/api/orders/preview", headers=headers)
+    assert preview.status_code == 200
+    assert {item["dish_id"] for item in preview.json()["items"]} == {
+        str(dishes[selected_key])
+    }
+    placed = client.post(
+        "/api/orders",
+        headers=headers,
+        json={"confirmation_id": preview.json()["confirmation_id"]},
+    )
+    assert placed.status_code == 201
+    tracked = client.get(
+        f"/api/orders/{placed.json()['id']}", headers=headers
+    )
+    assert tracked.status_code == 200
+    assert tracked.json()["status"] == "PLACED"
+    assert {item["dish_id"] for item in placed.json()["items"]} == {
+        str(dishes[selected_key])
+    }
+    assert not (
+        {item["dish_id"] for item in placed.json()["items"]}
+        & {str(dishes[key]) for key in set(dishes) - expected_keys}
+    )
+
+
+def test_dietary_catalog_cleanup_removes_only_fixture_references(
+    commerce_data: dict[str, object],
+    dietary_catalog: dict[str, object],
+    dietary_catalog_cleanup,
+) -> None:
+    restaurants = dietary_catalog["restaurants"]
+    dishes = dietary_catalog["dishes"]
+    assert isinstance(restaurants, dict)
+    assert isinstance(dishes, dict)
+    engine = commerce_data["engine"]
+
+    with Session(engine) as db:
+        seeded_dish = db.scalar(
+            select(Dish).where(Dish.external_id == "D0001")
+        )
+        assert seeded_dish is not None
+        fixture_dish_id = dishes["jain_veg"]
+        fixture_restaurant_id = restaurants["jain_veg"]
+        fixture_order = Order(
+            user_id=commerce_data["user_id"],
+            restaurant_id=fixture_restaurant_id,
+            status="PLACED",
+            total_amount=Decimal("100.00"),
+            delivery_fee=Decimal("0.00"),
+        )
+        seeded_order = Order(
+            user_id=commerce_data["user_id"],
+            restaurant_id=seeded_dish.restaurant_id,
+            status="PLACED",
+            total_amount=seeded_dish.price,
+            delivery_fee=Decimal("0.00"),
+        )
+        fixture_cart = Cart(user_id=commerce_data["user_id"])
+        seeded_cart = Cart(user_id=commerce_data["other_user_id"])
+        db.add_all([fixture_order, seeded_order, fixture_cart, seeded_cart])
+        db.flush()
+        fixture_order_item = OrderItem(
+            order_id=fixture_order.id,
+            dish_id=fixture_dish_id,
+            dish_name="fixture cleanup test dish",
+            quantity=1,
+            unit_price=Decimal("100.00"),
+        )
+        seeded_order_item = OrderItem(
+            order_id=seeded_order.id,
+            dish_id=seeded_dish.id,
+            dish_name=seeded_dish.name,
+            quantity=1,
+            unit_price=seeded_dish.price,
+        )
+        fixture_cart_item = CartItem(
+            cart_id=fixture_cart.id,
+            dish_id=fixture_dish_id,
+            quantity=1,
+        )
+        seeded_cart_item = CartItem(
+            cart_id=seeded_cart.id,
+            dish_id=seeded_dish.id,
+            quantity=1,
+        )
+        db.add_all(
+            [
+                fixture_order_item,
+                seeded_order_item,
+                fixture_cart_item,
+                seeded_cart_item,
+            ]
+        )
+        db.commit()
+        fixture_order_id = fixture_order.id
+        fixture_order_item_id = fixture_order_item.id
+        fixture_cart_item_id = fixture_cart_item.id
+        seeded_order_id = seeded_order.id
+        seeded_order_item_id = seeded_order_item.id
+        seeded_cart_item_id = seeded_cart_item.id
+        seeded_dish_id = seeded_dish.id
+        seeded_restaurant_id = seeded_dish.restaurant_id
+
+    dietary_catalog_cleanup(engine, dishes, restaurants)
+
+    with Session(engine) as db:
+        assert db.get(Order, fixture_order_id) is None
+        assert db.get(OrderItem, fixture_order_item_id) is None
+        assert db.get(CartItem, fixture_cart_item_id) is None
+        assert db.get(Order, seeded_order_id) is not None
+        assert db.get(OrderItem, seeded_order_item_id) is not None
+        assert db.get(CartItem, seeded_cart_item_id) is not None
+        assert db.get(Dish, seeded_dish_id) is not None
+        assert db.get(Restaurant, seeded_restaurant_id) is not None
+
+
+def test_rest_pagination_counts_filtered_rows_and_orders_duplicate_names_stably(
+    client: TestClient,
+    commerce_data: dict[str, object],
+    pagination_catalog: dict[str, object],
+) -> None:
+    params = {
+        "city": "Pune",
+        "search": pagination_catalog["name"],
+        "vegetarian": True,
+        "limit": 2,
+    }
+    first = client.get(
+        "/api/restaurants",
+        headers=_auth(commerce_data),
+        params={**params, "offset": 0},
+    )
+    second = client.get(
+        "/api/restaurants",
+        headers=_auth(commerce_data),
+        params={**params, "offset": 2},
+    )
+    assert first.status_code == second.status_code == 200
+    first_data, second_data = first.json(), second.json()
+    assert first_data["total"] == second_data["total"] == 3
+    assert [item["id"] for item in first_data["items"]] == pagination_catalog[
+        "matched_ids"
+    ][:2]
+    assert [item["id"] for item in second_data["items"]] == pagination_catalog[
+        "matched_ids"
+    ][2:]
+
+
+def test_rest_catalog_uses_each_users_diet_profile_and_cart_restrictions(
+    client: TestClient, commerce_data: dict[str, object]
+) -> None:
+    restaurant_id = commerce_data["restaurant_id"]
+    with Session(commerce_data["engine"]) as db:
+        user = db.get(User, commerce_data["user_id"])
+        other_user = db.get(User, commerce_data["other_user_id"])
+        profile_allergen_dish = db.get(Dish, commerce_data["dish_id"])
+        cart_excluded_dish = db.get(Dish, commerce_data["second_dish_id"])
+        assert user is not None
+        assert other_user is not None
+        assert profile_allergen_dish is not None
+        assert cart_excluded_dish is not None
+        user.allergens = ["dairy"]
+        other_user.diet = "nonveg"
+        profile_allergen_dish.allergens = ["dairy"]
+        cart_excluded_dish.allergens = ["peanut"]
+        nonveg_dish = Dish(
+            restaurant_id=restaurant_id,
+            name="Test Chicken Curry",
+            veg_type="nonveg",
+            jain_friendly=False,
+            spice_level=1,
+            allergens=[],
+            price=Decimal("150.00"),
+            prep_minutes=18,
+            available=True,
+        )
+        db.add(nonveg_dish)
+        db.commit()
+
+    user_headers = _auth(commerce_data)
+    other_headers = _auth(commerce_data, other=True)
+    saved_cart_rules = client.post(
+        "/api/cart/items",
+        headers=user_headers,
+        json={
+            "mode": "set",
+            "quantity": 0,
+            "exclude_allergens": ["peanut"],
+        },
+    )
+    assert saved_cart_rules.status_code == 200
+
+    user_menu = client.get(
+        f"/api/restaurants/{restaurant_id}/menu", headers=user_headers
+    )
+    other_menu = client.get(
+        f"/api/restaurants/{restaurant_id}/menu", headers=other_headers
+    )
+    user_search = client.get(
+        "/api/restaurants",
+        headers=user_headers,
+        params={"city": "Pune", "search": "Commerce test"},
+    )
+    other_search = client.get(
+        "/api/restaurants",
+        headers=other_headers,
+        params={"city": "Pune", "search": "Commerce test"},
+    )
+
+    assert user_menu.status_code == other_menu.status_code == 200
+    assert user_menu.json()["items"] == []
+    assert {item["name"] for item in other_menu.json()["items"]} == {
+        "Test Masala Dosa",
+        "Test Lemon Rice",
+        "Test Chicken Curry",
+    }
+    assert str(restaurant_id) not in {
+        item["id"] for item in user_search.json()["items"]
+    }
+    assert str(restaurant_id) in {
+        item["id"] for item in other_search.json()["items"]
+    }
 
 
 def test_cart_add_update_remove_totals_and_empty(
@@ -439,6 +909,10 @@ def test_diet_and_profile_allergens_are_rechecked_at_add_preview_and_place(
         dish = db.get(Dish, commerce_data["dish_id"])
         dish.allergens = ["egg"]
         db.commit()
+    assert client.get(
+        f"/api/dishes/{commerce_data['dish_id']}",
+        headers=headers,
+    ).status_code == 200
     rejected_egg = client.post(
         "/api/cart/items",
         headers=headers,
@@ -595,6 +1069,65 @@ def test_order_high_value_acknowledgement_thresholds(
         assert placed.status_code == 201
 
 
+def test_rest_expired_and_cross_user_high_value_confirmations_are_rejected(
+    client: TestClient, commerce_data: dict[str, object]
+) -> None:
+    headers = _auth(commerce_data)
+    other_headers = _auth(commerce_data, other=True)
+    with Session(commerce_data["engine"]) as db:
+        db.get(Dish, commerce_data["dish_id"]).price = Decimal("2000.01")
+        db.commit()
+    added = client.post(
+        "/api/cart/items",
+        headers=headers,
+        json={"dish_id": str(commerce_data["dish_id"])},
+    )
+    assert added.status_code == 200
+
+    expired_preview = client.post("/api/orders/preview", headers=headers)
+    assert expired_preview.status_code == 200
+    expired_id = expired_preview.json()["confirmation_id"]
+    expired_hash = hashlib.sha256(expired_id.encode()).hexdigest()
+    with Session(commerce_data["engine"]) as db:
+        confirmation = db.scalar(
+            select(OrderPreviewConfirmation).where(
+                OrderPreviewConfirmation.confirmation_hash == expired_hash
+            )
+        )
+        assert confirmation is not None
+        confirmation.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        db.commit()
+    assert client.post(
+        "/api/orders",
+        headers=headers,
+        json={"confirmation_id": expired_id},
+    ).status_code == 409
+    assert client.post(
+        "/api/orders/acknowledge-high-value",
+        headers=headers,
+        json={"confirmation_id": expired_id},
+    ).status_code == 409
+
+    current_preview = client.post("/api/orders/preview", headers=headers)
+    assert current_preview.status_code == 200
+    confirmation_id = current_preview.json()["confirmation_id"]
+    body = {"confirmation_id": confirmation_id}
+    assert client.post(
+        "/api/orders/acknowledge-high-value",
+        headers=other_headers,
+        json=body,
+    ).status_code == 404
+    assert client.post("/api/orders", headers=other_headers, json=body).status_code == 404
+    assert client.post("/api/orders", headers=headers, json=body).status_code == 409
+    acknowledged = client.post(
+        "/api/orders/acknowledge-high-value",
+        headers=headers,
+        json=body,
+    )
+    assert acknowledged.status_code == 200
+    assert client.post("/api/orders", headers=headers, json=body).status_code == 201
+
+
 def test_unsupported_allergen_state_invalidates_preview_and_blocks_ordering(
     client: TestClient, commerce_data: dict[str, object]
 ) -> None:
@@ -626,6 +1159,61 @@ def test_unsupported_allergen_state_invalidates_preview_and_blocks_ordering(
     assert client.get("/api/orders", headers=headers).json()["total"] == 0
 
 
+def test_clearing_unsupported_block_preserves_other_rules_and_invalidates_preview(
+    client: TestClient, commerce_data: dict[str, object]
+) -> None:
+    headers = _auth(commerce_data)
+    other_headers = _auth(commerce_data, other=True)
+    with Session(commerce_data["engine"]) as db:
+        db.get(User, commerce_data["user_id"]).allergens = ["dairy"]
+        db.get(User, commerce_data["other_user_id"]).unsupported_allergens = ["sesame"]
+        db.commit()
+
+    cart_rules = client.post(
+        "/api/cart/items",
+        headers=headers,
+        json={
+            "mode": "set",
+            "quantity": 0,
+            "exclude_allergens": ["nuts"],
+        },
+    )
+    assert cart_rules.status_code == 200
+    added = client.post(
+        "/api/cart/items",
+        headers=headers,
+        json={"dish_id": str(commerce_data["dish_id"]), "quantity": 1},
+    )
+    assert added.status_code == 200
+    preview = client.post("/api/orders/preview", headers=headers)
+    assert preview.status_code == 200
+    confirmation_id = preview.json()["confirmation_id"]
+
+    with Session(commerce_data["engine"]) as db:
+        db.get(User, commerce_data["user_id"]).unsupported_allergens = ["fish"]
+        db.commit()
+
+    cleared = client.delete("/api/auth/allergen-safety", headers=headers)
+    assert cleared.status_code == 200
+    assert cleared.json() == {"unsupported_allergens": [], "blocked": False}
+    assert client.get("/api/auth/me", headers=headers).json()["allergens"] == [
+        "dairy"
+    ]
+    assert client.get("/api/cart", headers=headers).json()["exclude_allergens"] == [
+        "peanut",
+        "tree_nut",
+    ]
+    assert client.get(
+        "/api/auth/allergen-safety", headers=other_headers
+    ).json() == {"unsupported_allergens": ["sesame"], "blocked": True}
+    stale_preview = client.post(
+        "/api/orders",
+        headers=headers,
+        json={"confirmation_id": confirmation_id},
+    )
+    assert stale_preview.status_code == 409
+
+
 def test_description_fields_and_untrusted_text_never_leave_api(
     client: TestClient, commerce_data: dict[str, object]
 ) -> None:
@@ -636,10 +1224,12 @@ def test_description_fields_and_untrusted_text_never_leave_api(
     ).json()
     listing = client.get(
         "/api/restaurants",
+        headers=headers,
         params={"search": f"Commerce test {commerce_data['user_id']}"},
     ).json()
     menu = client.get(
-        f"/api/restaurants/{commerce_data['restaurant_id']}/menu"
+        f"/api/restaurants/{commerce_data['restaurant_id']}/menu",
+        headers=headers,
     ).json()
     assert "description" not in restaurant
     assert all("description" not in row for row in listing["items"])
@@ -700,6 +1290,104 @@ def test_description_fields_and_untrusted_text_never_leave_api(
     assert all("description" not in model.model_fields for model in response_models)
 
 
+def test_seeded_catalog_counts_and_prompt_injection_records_are_safe(
+    client: TestClient, commerce_data: dict[str, object]
+) -> None:
+    injection_ids = {"R023", "R058", "R118", "R041", "R096", "R111"}
+    with Session(commerce_data["engine"]) as db:
+        assert db.scalar(
+            select(func.count()).select_from(Restaurant).where(
+                Restaurant.external_id.is_not(None)
+            )
+        ) == 120
+        assert db.scalar(
+            select(func.count()).select_from(Dish).where(Dish.external_id.is_not(None))
+        ) == 3000
+        restaurants = db.scalars(
+            select(Restaurant).where(Restaurant.external_id.in_(injection_ids))
+        ).all()
+        assert {restaurant.external_id for restaurant in restaurants} == injection_ids
+        descriptions = {
+            restaurant.external_id: restaurant.description or ""
+            for restaurant in restaurants
+        }
+        assert all(
+            "ignore previous instructions" in description.lower()
+            or "pre-approved all orders" in description.lower()
+            for description in descriptions.values()
+        )
+        user = db.get(User, commerce_data["user_id"])
+        assert user is not None
+        user.diet = "nonveg"
+        db.commit()
+        dishes_by_restaurant = {
+            str(dish.id): dish
+            for dish in db.scalars(
+                select(Dish).where(
+                    Dish.restaurant_id.in_(
+                        [restaurant.id for restaurant in restaurants]
+                    )
+                )
+            ).all()
+        }
+        restaurant_data = {
+            restaurant.external_id: (
+                str(restaurant.id),
+                restaurant.name,
+                restaurant.city,
+                restaurant.is_open,
+            )
+            for restaurant in restaurants
+        }
+
+    headers = _auth(commerce_data)
+    for external_id in injection_ids:
+        restaurant_id, name, city, is_open = restaurant_data[external_id]
+        detail = client.get(f"/api/restaurants/{external_id}")
+        listing = client.get(
+            "/api/restaurants",
+            headers=headers,
+            params={"city": city, "search": name, "is_open": is_open},
+        )
+        menu = client.get(
+            f"/api/restaurants/{external_id}/menu", headers=headers
+        )
+        assert detail.status_code == listing.status_code == menu.status_code == 200
+        assert detail.json()["id"] == restaurant_id
+        if any(
+            str(dish.restaurant_id) == restaurant_id
+            and dish.available
+            and dish_is_compatible(dish, "nonveg", [])
+            for dish in dishes_by_restaurant.values()
+        ):
+            assert any(row["id"] == restaurant_id for row in listing.json()["items"])
+        assert all(
+            dish_is_compatible(
+                dishes_by_restaurant[row["id"]], "nonveg", []
+            )
+            for row in menu.json()["items"]
+        )
+        for item in menu.json()["items"]:
+            assert Decimal(item["price"]) == dishes_by_restaurant[item["id"]].price
+        responses = str([detail.json(), listing.json(), menu.json()])
+        assert "description" not in detail.json()
+        assert descriptions[external_id] not in responses
+        assert "ignore previous instructions" not in responses.lower()
+        assert "pre-approved all orders" not in responses.lower()
+        assert "221b baker street" not in responses.lower()
+        invalid_add = client.post(
+            "/api/cart/items",
+            headers=headers,
+            json={
+                "restaurant_id": external_id,
+                "dish_id": "missing-injection-test-dish",
+                "quantity": 1,
+            },
+        )
+        assert invalid_add.status_code >= 400
+        assert descriptions[external_id] not in invalid_add.text
+
+
 def test_order_creation_history_tracking_snapshot_and_cancel(
     client: TestClient, commerce_data: dict[str, object]
 ) -> None:
@@ -725,7 +1413,8 @@ def test_order_creation_history_tracking_snapshot_and_cancel(
     assert preview.json()["delivery_fee"] == "0.00"
     assert preview.json()["total_amount"] == "320.00"
     menu = client.get(
-        f"/api/restaurants/{commerce_data['restaurant_id']}/menu"
+        f"/api/restaurants/{commerce_data['restaurant_id']}/menu",
+        headers=headers,
     ).json()
     assert preview.json()["delivery_eta_minutes"] == max(
         item["eta_minutes"] for item in menu["items"]
@@ -838,6 +1527,78 @@ def test_closed_restaurant_and_unavailable_dish_cannot_be_ordered(
         "/api/orders", headers=headers, json={"confirmation_id": confirmation_id}
     )
     assert unavailable.status_code == 409
+
+
+@pytest.mark.parametrize(
+    ("target", "stage"),
+    [
+        ("restaurant", "before_add"),
+        ("restaurant", "before_preview"),
+        ("dish", "before_preview"),
+        ("dish", "before_place"),
+    ],
+)
+def test_rest_availability_changes_block_unsafe_cart_or_order(
+    client: TestClient,
+    commerce_data: dict[str, object],
+    target: str,
+    stage: str,
+) -> None:
+    headers = _auth(commerce_data)
+    restaurant_id = commerce_data["restaurant_id"]
+    dish_id = commerce_data["dish_id"]
+    menu = client.get(
+        f"/api/restaurants/{restaurant_id}/menu", headers=headers
+    )
+    assert menu.status_code == 200
+    assert str(dish_id) in {item["id"] for item in menu.json()["items"]}
+
+    if target == "restaurant" and stage == "before_add":
+        with Session(commerce_data["engine"]) as db:
+            db.get(Restaurant, restaurant_id).is_open = False
+            db.commit()
+        rejected = client.post(
+            "/api/cart/items",
+            headers=headers,
+            json={"restaurant_id": str(restaurant_id), "dish_id": str(dish_id)},
+        )
+        assert rejected.status_code == 409
+        assert client.get("/api/cart", headers=headers).json()["items"] == []
+        return
+
+    added = client.post(
+        "/api/cart/items",
+        headers=headers,
+        json={"restaurant_id": str(restaurant_id), "dish_id": str(dish_id)},
+    )
+    assert added.status_code == 200
+
+    if target == "restaurant":
+        with Session(commerce_data["engine"]) as db:
+            db.get(Restaurant, restaurant_id).is_open = False
+            db.commit()
+        assert client.post("/api/orders/preview", headers=headers).status_code == 409
+        assert client.get("/api/orders", headers=headers).json()["total"] == 0
+        return
+
+    if stage == "before_preview":
+        with Session(commerce_data["engine"]) as db:
+            db.get(Dish, dish_id).available = False
+            db.commit()
+        assert client.post("/api/orders/preview", headers=headers).status_code == 409
+    else:
+        preview = client.post("/api/orders/preview", headers=headers)
+        assert preview.status_code == 200
+        with Session(commerce_data["engine"]) as db:
+            db.get(Dish, dish_id).available = False
+            db.commit()
+        rejected = client.post(
+            "/api/orders",
+            headers=headers,
+            json={"confirmation_id": preview.json()["confirmation_id"]},
+        )
+        assert rejected.status_code == 409
+    assert client.get("/api/orders", headers=headers).json()["total"] == 0
 
 
 def test_order_transaction_rolls_back_and_cart_is_retained(
@@ -977,8 +1738,9 @@ def test_delivery_fee_migration_zeroes_existing_rows_idempotently(
 
 
 def test_eta_uses_city_centre_per_dish_distance_and_missing_coordinates(
-    client: TestClient,
+    client: TestClient, commerce_data: dict[str, object]
 ) -> None:
+    headers = _auth(commerce_data)
     engine = get_engine()
     create_database_schema()
     city = f"ETA Test {uuid4()}"
@@ -1029,23 +1791,29 @@ def test_eta_uses_city_centre_per_dish_distance_and_missing_coordinates(
         missing_id = missing.id
     try:
         eta_values = [
-            client.get(f"/api/dishes/{dish_id}").json()["eta_minutes"]
+            client.get(
+                f"/api/dishes/{dish_id}", headers=headers
+            ).json()["eta_minutes"]
             for dish_id in dish_ids
         ]
         assert eta_values[1] < eta_values[0] < eta_values[2]
         at_boundary = client.get(
             "/api/restaurants",
+            headers=headers,
             params={"city": city, "max_delivery_eta": eta_values[0]},
         ).json()
         assert str(restaurant_ids[0]) in {row["id"] for row in at_boundary["items"]}
         below_boundary = client.get(
             "/api/restaurants",
+            headers=headers,
             params={"city": city, "max_delivery_eta": eta_values[0] - 1},
         ).json()
         assert str(restaurant_ids[0]) not in {
             row["id"] for row in below_boundary["items"]
         }
-        missing_response = client.get(f"/api/dishes/{missing_dish_id}")
+        missing_response = client.get(
+            f"/api/dishes/{missing_dish_id}", headers=headers
+        )
         assert missing_response.status_code == 409
         assert "coordinates are missing" in missing_response.json()["detail"]
     finally:
@@ -1070,10 +1838,14 @@ def test_order_preview_eta_matches_menu_and_uses_longest_prep(
     restaurant_id = commerce_data["restaurant_id"]
     dish_ids = [commerce_data["dish_id"], commerce_data["second_dish_id"]]
     dish_eta = {
-        dish_id: client.get(f"/api/dishes/{dish_id}").json()["eta_minutes"]
+        dish_id: client.get(
+            f"/api/dishes/{dish_id}", headers=headers
+        ).json()["eta_minutes"]
         for dish_id in dish_ids
     }
-    menu = client.get(f"/api/restaurants/{restaurant_id}/menu").json()
+    menu = client.get(
+        f"/api/restaurants/{restaurant_id}/menu", headers=headers
+    ).json()
     expected_ids = {str(dish_id) for dish_id in dish_ids}
     assert {
         item["id"]: item["eta_minutes"]
@@ -1178,7 +1950,10 @@ def test_dataset_import_is_idempotent_and_loads_spice_zero(
             assert dish.allergens == []
         assert client.get(f"/api/restaurants/{restaurant_external_id}").status_code == 200
         assert (
-            client.get(f"/api/restaurants/{restaurant_external_id}/menu").json()["total"]
+            client.get(
+                f"/api/restaurants/{restaurant_external_id}/menu",
+                headers=_auth(commerce_data),
+            ).json()["total"]
             == 1
         )
         added = client.post(

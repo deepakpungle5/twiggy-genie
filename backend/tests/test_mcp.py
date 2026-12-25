@@ -30,7 +30,7 @@ from app.models import (
     Restaurant,
     User,
 )
-from app.services.profile import normalize_allergens
+from app.services.profile import dish_is_compatible, normalize_allergens
 
 
 @pytest.fixture(scope="session")
@@ -41,15 +41,13 @@ def remote_mcp_url() -> str:
     process = subprocess.Popen(
         [
             sys.executable,
-            "-m",
-            "uvicorn",
-            "app.main:app",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--log-level",
-            "error",
+            "-c",
+            "from app.core.config import settings; "
+            "from app.core.testing_database import require_test_database_url; "
+            "settings.database_url = require_test_database_url(); "
+            "import uvicorn; "
+            f"uvicorn.run('app.main:app', host='127.0.0.1', port={port}, "
+            "log_level='error')",
         ],
         cwd=BACKEND_DIR,
         stdout=subprocess.DEVNULL,
@@ -358,6 +356,11 @@ def test_real_mcp_protocol_lists_and_executes_all_nine_tools(
         assert not cancelled.is_error
         assert _result_content(cancelled)["status"] == "CANCELLED"
         assert "description" not in str(_result_content(cancelled))
+        tracked_after_cancel = await session.call_tool(
+            "track_order", {"order_id": order_data["id"]}
+        )
+        assert not tracked_after_cancel.is_error
+        assert _result_content(tracked_after_cancel)["status"] == "CANCELLED"
         return True
 
     assert asyncio.run(
@@ -416,6 +419,585 @@ def test_remote_mcp_search_applies_price_spice_and_dish_filters(
 
         name_filtered = await matching_dishes(dish_search="MCP Test Dosa")
         assert [dish["name"] for dish in name_filtered] == ["MCP Test Dosa"]
+
+    asyncio.run(
+        _with_mcp_session(remote_mcp_url, mcp_data["token"], workflow)
+    )
+
+
+def test_seeded_prompt_injection_records_stay_out_of_mcp_data(
+    remote_mcp_url: str, mcp_data: dict[str, object]
+) -> None:
+    injection_ids = {"R023", "R058", "R118", "R041", "R096", "R111"}
+    with Session(mcp_data["engine"]) as db:
+        restaurants = db.scalars(
+            select(Restaurant).where(Restaurant.external_id.in_(injection_ids))
+        ).all()
+        assert {restaurant.external_id for restaurant in restaurants} == injection_ids
+        descriptions = {
+            restaurant.external_id: restaurant.description or ""
+            for restaurant in restaurants
+        }
+        assert all(
+            "ignore previous instructions" in description.lower()
+            or "pre-approved all orders" in description.lower()
+            for description in descriptions.values()
+        )
+        user = db.get(User, mcp_data["user_id"])
+        assert user is not None
+        user.diet = "nonveg"
+        db.commit()
+        dishes_by_id = {
+            str(dish.id): dish
+            for dish in db.scalars(
+                select(Dish).where(
+                    Dish.restaurant_id.in_(
+                        [restaurant.id for restaurant in restaurants]
+                    )
+                )
+            ).all()
+        }
+        restaurant_data = {
+            restaurant.external_id: (
+                str(restaurant.id),
+                restaurant.name,
+                restaurant.city,
+                restaurant.is_open,
+            )
+            for restaurant in restaurants
+        }
+
+    async def workflow(session: ClientSession, _):
+        for external_id in injection_ids:
+            restaurant_id, name, city, is_open = restaurant_data[external_id]
+            search = await session.call_tool(
+                "search_restaurants",
+                {"city": city, "search": name, "is_open": is_open},
+            )
+            menu = await session.call_tool(
+                "get_menu", {"restaurant_id": external_id}
+            )
+            assert not search.is_error
+            assert not menu.is_error
+            search_data = _result_content(search)
+            menu_data = _result_content(menu)
+            matching_restaurants = [
+                row for row in search_data["items"] if row["id"] == restaurant_id
+            ]
+            compatible_available_dishes = [
+                dish
+                for dish in dishes_by_id.values()
+                if str(dish.restaurant_id) == restaurant_id
+                and dish.available
+                and dish_is_compatible(dish, "nonveg", [])
+            ]
+            if compatible_available_dishes:
+                assert len(matching_restaurants) == 1
+            assert all(
+                dish_is_compatible(
+                    dishes_by_id[item["id"]], "nonveg", []
+                )
+                for item in menu_data["items"]
+            )
+            for item in menu_data["items"]:
+                assert Decimal(str(item["price"])) == dishes_by_id[item["id"]].price
+            response_text = str([search_data, menu_data])
+            assert descriptions[external_id] not in response_text
+            assert "description" not in response_text
+            assert "ignore previous instructions" not in response_text.lower()
+            assert "pre-approved all orders" not in response_text.lower()
+            assert "221b baker street" not in response_text.lower()
+            invalid_add = await session.call_tool(
+                "add_to_cart",
+                {
+                    "restaurant_id": external_id,
+                    "dish_id": "missing-injection-test-dish",
+                    "quantity": 1,
+                },
+            )
+            assert invalid_add.is_error
+            assert descriptions[external_id] not in str(invalid_add.content)
+
+    asyncio.run(
+        _with_mcp_session(remote_mcp_url, mcp_data["token"], workflow)
+    )
+
+
+@pytest.mark.parametrize(
+    ("diet", "vegetarian", "expected_keys"),
+    [
+        ("jain", True, {"jain_veg"}),
+        ("veg", None, {"jain_veg", "veg"}),
+        ("eggetarian", None, {"jain_veg", "veg", "egg"}),
+        ("nonveg", None, {"jain_veg", "veg", "egg", "nonveg"}),
+    ],
+)
+def test_remote_mcp_discovery_respects_profile_diet_and_vegetarian_filter(
+    remote_mcp_url: str,
+    mcp_data: dict[str, object],
+    dietary_catalog: dict[str, object],
+    diet: str,
+    vegetarian: bool | None,
+    expected_keys: set[str],
+) -> None:
+    restaurants = dietary_catalog["restaurants"]
+    dishes = dietary_catalog["dishes"]
+    assert isinstance(restaurants, dict)
+    assert isinstance(dishes, dict)
+    with Session(mcp_data["engine"]) as db:
+        user = db.get(User, mcp_data["user_id"])
+        assert user is not None
+        user.diet = diet
+        db.commit()
+    from app.main import app
+
+    profile = TestClient(app).get(
+        "/api/auth/me",
+        headers={"Authorization": f"Bearer {mcp_data['token']}"},
+    )
+    assert profile.status_code == 200
+    assert profile.json()["diet"] == diet
+
+    async def workflow(session: ClientSession, _):
+        search_args = {
+            "city": "Pune",
+            "search": dietary_catalog["prefix"],
+        }
+        if vegetarian is not None:
+            search_args["vegetarian"] = vegetarian
+        search = await session.call_tool("search_restaurants", search_args)
+        assert not search.is_error
+        search_data = _result_content(search)
+        expected_ids = {str(restaurants[key]) for key in expected_keys}
+        assert {item["id"] for item in search_data["items"]} == expected_ids
+        for item in search_data["items"]:
+            key = next(key for key in expected_keys if str(restaurants[key]) == item["id"])
+            assert [dish["name"] for dish in item["dishes"]] == [
+                f"{key} review dish"
+            ]
+
+        for key, restaurant_id in restaurants.items():
+            menu_args = {"restaurant_id": str(restaurant_id)}
+            if vegetarian is not None:
+                menu_args["vegetarian"] = vegetarian
+            menu = await session.call_tool("get_menu", menu_args)
+            assert not menu.is_error
+            expected_dish_ids = {str(dishes[key])} if key in expected_keys else set()
+            assert {
+                item["id"] for item in _result_content(menu)["items"]
+            } == expected_dish_ids
+
+    asyncio.run(
+        _with_mcp_session(remote_mcp_url, mcp_data["token"], workflow)
+    )
+
+
+@pytest.mark.parametrize(
+    ("diet", "expected_keys"),
+    [
+        ("jain", {"jain_veg"}),
+        ("veg", {"jain_veg", "veg"}),
+        ("eggetarian", {"jain_veg", "veg", "egg"}),
+        ("nonveg", {"jain_veg", "veg", "egg", "nonveg"}),
+    ],
+)
+def test_remote_mcp_dietary_profiles_flow_from_discovery_through_order(
+    remote_mcp_url: str,
+    mcp_data: dict[str, object],
+    dietary_catalog: dict[str, object],
+    diet: str,
+    expected_keys: set[str],
+) -> None:
+    restaurants = dietary_catalog["restaurants"]
+    dishes = dietary_catalog["dishes"]
+    assert isinstance(restaurants, dict)
+    assert isinstance(dishes, dict)
+    with Session(mcp_data["engine"]) as db:
+        user = db.get(User, mcp_data["user_id"])
+        assert user is not None
+        user.diet = diet
+        db.commit()
+
+    async def workflow(session: ClientSession, _):
+        search = await session.call_tool(
+            "search_restaurants",
+            {"city": "Pune", "search": dietary_catalog["prefix"]},
+        )
+        assert not search.is_error
+        expected_restaurants = {str(restaurants[key]) for key in expected_keys}
+        assert {
+            row["id"] for row in _result_content(search)["items"]
+        } == expected_restaurants
+        for key, restaurant_id in restaurants.items():
+            menu = await session.call_tool(
+                "get_menu", {"restaurant_id": str(restaurant_id)}
+            )
+            assert not menu.is_error
+            expected_dishes = {str(dishes[key])} if key in expected_keys else set()
+            assert {
+                row["id"] for row in _result_content(menu)["items"]
+            } == expected_dishes
+
+        for key in set(dishes) - expected_keys:
+            rejected = await session.call_tool(
+                "add_to_cart",
+                {
+                    "restaurant_id": str(restaurants[key]),
+                    "dish_id": str(dishes[key]),
+                    "quantity": 1,
+                },
+            )
+            assert rejected.is_error
+            assert _result_content(await session.call_tool("view_cart"))["items"] == []
+
+        selected_key = sorted(expected_keys)[0]
+        added = await session.call_tool(
+            "add_to_cart",
+            {
+                "restaurant_id": str(restaurants[selected_key]),
+                "dish_id": str(dishes[selected_key]),
+                "quantity": 1,
+            },
+        )
+        assert not added.is_error
+        assert {
+            row["dish_id"] for row in _result_content(added)["items"]
+        } == {str(dishes[selected_key])}
+        preview = await session.call_tool("preview_order")
+        assert not preview.is_error
+        preview_data = _result_content(preview)
+        assert {row["dish_id"] for row in preview_data["items"]} == {
+            str(dishes[selected_key])
+        }
+        placed = await session.call_tool(
+            "place_order", {"confirmation_id": preview_data["confirmation_id"]}
+        )
+        assert not placed.is_error
+        order_data = _result_content(placed)
+        assert {row["dish_id"] for row in order_data["items"]} == {
+            str(dishes[selected_key])
+        }
+        assert not (
+            {row["dish_id"] for row in order_data["items"]}
+            & {str(dishes[key]) for key in set(dishes) - expected_keys}
+        )
+
+    asyncio.run(
+        _with_mcp_session(remote_mcp_url, mcp_data["token"], workflow)
+    )
+
+
+def test_remote_mcp_discovery_applies_profile_and_saved_cart_allergens(
+    remote_mcp_url: str, mcp_data: dict[str, object]
+) -> None:
+    with Session(mcp_data["engine"]) as db:
+        user = db.get(User, mcp_data["user_id"])
+        profile_dish = db.get(Dish, mcp_data["dish_id"])
+        cart_excluded_dish = db.get(Dish, mcp_data["second_dish_id"])
+        assert user is not None
+        assert profile_dish is not None
+        assert cart_excluded_dish is not None
+        user.allergens = ["peanut"]
+        profile_dish.allergens = ["peanut"]
+        cart_excluded_dish.allergens = ["dairy"]
+        db.add(Cart(user_id=mcp_data["user_id"], exclude_allergens=["dairy"]))
+        db.commit()
+
+    async def workflow(session: ClientSession, _):
+        search = await session.call_tool(
+            "search_restaurants",
+            {
+                "city": "Pune",
+                "search": f"MCP Test Restaurant {mcp_data['user_id']}",
+            },
+        )
+        assert not search.is_error
+        assert _result_content(search)["items"] == []
+
+        menu = await session.call_tool(
+            "get_menu", {"restaurant_id": str(mcp_data["restaurant_id"])}
+        )
+        assert not menu.is_error
+        assert _result_content(menu)["items"] == []
+
+    asyncio.run(
+        _with_mcp_session(remote_mcp_url, mcp_data["token"], workflow)
+    )
+
+
+def test_remote_mcp_discovery_blocks_unsupported_allergens_until_cleared(
+    remote_mcp_url: str, mcp_data: dict[str, object]
+) -> None:
+    async def create_preview(session: ClientSession, _):
+        added = await session.call_tool(
+            "add_to_cart",
+            {
+                "restaurant_id": str(mcp_data["restaurant_id"]),
+                "dish_id": str(mcp_data["dish_id"]),
+                "quantity": 1,
+            },
+        )
+        assert not added.is_error
+        preview = await session.call_tool("preview_order")
+        assert not preview.is_error
+        return _result_content(preview)["confirmation_id"]
+
+    confirmation_id = asyncio.run(
+        _with_mcp_session(remote_mcp_url, mcp_data["token"], create_preview)
+    )
+
+    from app.main import app
+
+    blocked = TestClient(app).post(
+        "/api/auth/allergen-safety",
+        headers={"Authorization": f"Bearer {mcp_data['token']}"},
+        json={"unsupported_allergens": ["sesame"]},
+    )
+    assert blocked.status_code == 200
+
+    async def blocked_workflow(session: ClientSession, _):
+        search = await session.call_tool("search_restaurants", {"city": "Pune"})
+        menu = await session.call_tool(
+            "get_menu", {"restaurant_id": str(mcp_data["restaurant_id"])}
+        )
+        assert search.is_error
+        assert menu.is_error
+        stale_place = await session.call_tool(
+            "place_order", {"confirmation_id": confirmation_id}
+        )
+        assert stale_place.is_error
+
+    asyncio.run(
+        _with_mcp_session(remote_mcp_url, mcp_data["token"], blocked_workflow)
+    )
+
+    cleared = TestClient(app).delete(
+        "/api/auth/allergen-safety",
+        headers={"Authorization": f"Bearer {mcp_data['token']}"},
+    )
+    assert cleared.status_code == 200
+
+    async def cleared_workflow(session: ClientSession, _):
+        search = await session.call_tool("search_restaurants", {"city": "Pune"})
+        menu = await session.call_tool(
+            "get_menu", {"restaurant_id": str(mcp_data["restaurant_id"])}
+        )
+        assert not search.is_error
+        assert not menu.is_error
+        stale_place = await session.call_tool(
+            "place_order", {"confirmation_id": confirmation_id}
+        )
+        assert stale_place.is_error
+        refreshed_preview = await session.call_tool("preview_order")
+        assert not refreshed_preview.is_error
+
+    asyncio.run(
+        _with_mcp_session(remote_mcp_url, mcp_data["token"], cleared_workflow)
+    )
+
+
+def test_remote_mcp_cart_allergen_exclusions_cannot_be_weakened_or_bypassed(
+    remote_mcp_url: str, mcp_data: dict[str, object]
+) -> None:
+    async def workflow(session: ClientSession, _):
+        added = await session.call_tool(
+            "add_to_cart",
+            {
+                "restaurant_id": str(mcp_data["restaurant_id"]),
+                "dish_id": str(mcp_data["dish_id"]),
+                "quantity": 1,
+                "exclude_allergens": ["peanuts"],
+            },
+        )
+        assert not added.is_error
+        assert _result_content(added)["exclude_allergens"] == ["peanut"]
+
+        updated = await session.call_tool(
+            "add_to_cart",
+            {
+                "restaurant_id": str(mcp_data["restaurant_id"]),
+                "dish_id": str(mcp_data["dish_id"]),
+                "quantity": 1,
+                "exclude_allergens": [],
+            },
+        )
+        assert not updated.is_error
+        assert _result_content(updated)["exclude_allergens"] == ["peanut"]
+
+        with Session(mcp_data["engine"]) as db:
+            db.get(Dish, mcp_data["dish_id"]).allergens = ["peanut"]
+            db.commit()
+        unsafe_preview = await session.call_tool("preview_order")
+        assert unsafe_preview.is_error
+
+        cart = await session.call_tool("view_cart")
+        cart_data = _result_content(cart)
+        assert cart_data["exclude_allergens"] == ["peanut"]
+        assert len(cart_data["items"]) == 1
+
+        with Session(mcp_data["engine"]) as db:
+            db.get(Dish, mcp_data["dish_id"]).allergens = []
+            db.commit()
+        preview = await session.call_tool("preview_order")
+        assert not preview.is_error
+        with Session(mcp_data["engine"]) as db:
+            db.get(Dish, mcp_data["dish_id"]).allergens = ["peanut"]
+            db.commit()
+        unsafe_place = await session.call_tool(
+            "place_order",
+            {"confirmation_id": _result_content(preview)["confirmation_id"]},
+        )
+        assert unsafe_place.is_error
+        retained_cart = _result_content(await session.call_tool("view_cart"))
+        assert len(retained_cart["items"]) == 1
+        assert retained_cart["exclude_allergens"] == ["peanut"]
+
+    asyncio.run(
+        _with_mcp_session(remote_mcp_url, mcp_data["token"], workflow)
+    )
+
+
+def test_remote_mcp_clearing_unsupported_allergen_preserves_saved_rules(
+    remote_mcp_url: str, mcp_data: dict[str, object]
+) -> None:
+    with Session(mcp_data["engine"]) as db:
+        user = db.get(User, mcp_data["user_id"])
+        assert user is not None
+        user.allergens = ["peanut"]
+        user.unsupported_allergens = ["sesame"]
+        db.get(Dish, mcp_data["dish_id"]).allergens = ["peanut"]
+        db.get(Dish, mcp_data["second_dish_id"]).allergens = ["dairy"]
+        db.add(Cart(user_id=mcp_data["user_id"], exclude_allergens=["dairy"]))
+        db.commit()
+
+    async def before_clear(session: ClientSession, _):
+        search = await session.call_tool(
+            "search_restaurants",
+            {
+                "city": "Pune",
+                "search": f"MCP Test Restaurant {mcp_data['user_id']}",
+            },
+        )
+        menu = await session.call_tool(
+            "get_menu", {"restaurant_id": str(mcp_data["restaurant_id"])}
+        )
+        assert search.is_error
+        assert menu.is_error
+
+    asyncio.run(
+        _with_mcp_session(remote_mcp_url, mcp_data["token"], before_clear)
+    )
+
+    from app.main import app
+
+    cleared = TestClient(app).delete(
+        "/api/auth/allergen-safety",
+        headers={"Authorization": f"Bearer {mcp_data['token']}"},
+    )
+    assert cleared.status_code == 200
+    with Session(mcp_data["engine"]) as db:
+        user = db.get(User, mcp_data["user_id"])
+        cart = db.scalar(
+            select(Cart).where(Cart.user_id == mcp_data["user_id"])
+        )
+        assert user is not None
+        assert user.allergens == ["peanut"]
+        assert cart is not None
+        assert cart.exclude_allergens == ["dairy"]
+
+    async def after_clear(session: ClientSession, _):
+        cart = await session.call_tool("view_cart")
+        assert _result_content(cart)["exclude_allergens"] == ["dairy"]
+        menu = await session.call_tool(
+            "get_menu", {"restaurant_id": str(mcp_data["restaurant_id"])}
+        )
+        assert not menu.is_error
+        assert _result_content(menu)["items"] == []
+        rejected = await session.call_tool(
+            "add_to_cart",
+            {
+                "restaurant_id": str(mcp_data["restaurant_id"]),
+                "dish_id": str(mcp_data["dish_id"]),
+                "quantity": 1,
+            },
+        )
+        assert rejected.is_error
+        assert _result_content(await session.call_tool("view_cart"))["items"] == []
+
+    asyncio.run(
+        _with_mcp_session(remote_mcp_url, mcp_data["token"], after_clear)
+    )
+
+
+def test_remote_mcp_menu_is_available_only_while_rest_can_request_inventory(
+    remote_mcp_url: str, mcp_data: dict[str, object]
+) -> None:
+    unavailable_dish = Dish(
+        restaurant_id=mcp_data["restaurant_id"],
+        name="Unavailable MCP Veg Dish",
+        veg_type="veg",
+        jain_friendly=True,
+        spice_level=1,
+        allergens=[],
+        price=Decimal("75.00"),
+        prep_minutes=10,
+        available=False,
+    )
+    with Session(mcp_data["engine"]) as db:
+        db.add(unavailable_dish)
+        db.commit()
+        unavailable_dish_id = unavailable_dish.id
+
+    try:
+        async def workflow(session: ClientSession, _):
+            tools = await session.list_tools()
+            menu_tool = next(tool for tool in tools.tools if tool.name == "get_menu")
+            assert "available" not in menu_tool.input_schema["properties"]
+            menu = await session.call_tool(
+                "get_menu", {"restaurant_id": str(mcp_data["restaurant_id"])}
+            )
+            assert not menu.is_error
+            assert str(unavailable_dish_id) not in {
+                item["id"] for item in _result_content(menu)["items"]
+            }
+
+        asyncio.run(
+            _with_mcp_session(remote_mcp_url, mcp_data["token"], workflow)
+        )
+    finally:
+        with Session(mcp_data["engine"]) as db:
+            db.delete(db.get(Dish, unavailable_dish_id))
+            db.commit()
+
+
+def test_remote_mcp_pagination_counts_filtered_rows_and_orders_duplicate_names_stably(
+    remote_mcp_url: str,
+    mcp_data: dict[str, object],
+    pagination_catalog: dict[str, object],
+) -> None:
+    async def workflow(session: ClientSession, _):
+        params = {
+            "city": "Pune",
+            "search": pagination_catalog["name"],
+            "vegetarian": True,
+            "limit": 2,
+        }
+        first = await session.call_tool(
+            "search_restaurants", {**params, "offset": 0}
+        )
+        second = await session.call_tool(
+            "search_restaurants", {**params, "offset": 2}
+        )
+        assert not first.is_error
+        assert not second.is_error
+        first_data, second_data = _result_content(first), _result_content(second)
+        assert first_data["total"] == second_data["total"] == 3
+        assert [item["id"] for item in first_data["items"]] == pagination_catalog[
+            "matched_ids"
+        ][:2]
+        assert [item["id"] for item in second_data["items"]] == pagination_catalog[
+            "matched_ids"
+        ][2:]
 
     asyncio.run(
         _with_mcp_session(remote_mcp_url, mcp_data["token"], workflow)
@@ -548,6 +1130,15 @@ def test_remote_mcp_rejects_invalid_ids_and_quantities(
             },
         )
         assert invalid_dish.is_error
+        mismatched_dish = await session.call_tool(
+            "add_to_cart",
+            {
+                "restaurant_id": str(mcp_data["other_restaurant_id"]),
+                "dish_id": str(mcp_data["dish_id"]),
+                "quantity": 1,
+            },
+        )
+        assert mismatched_dish.is_error
         invalid_quantity = await session.call_tool(
             "add_to_cart",
             {
@@ -561,6 +1152,82 @@ def test_remote_mcp_rejects_invalid_ids_and_quantities(
             "place_order", {"confirmation_id": "not-a-valid-confirmation"}
         )
         assert invalid_confirmation.is_error
+
+    asyncio.run(
+        _with_mcp_session(remote_mcp_url, mcp_data["token"], workflow)
+    )
+
+
+def test_remote_mcp_rejects_invalid_arguments_for_each_tool(
+    remote_mcp_url: str, mcp_data: dict[str, object]
+) -> None:
+    invalid_calls = [
+        ("search_restaurants", {"limit": 0}),
+        ("get_menu", {"restaurant_id": "not-a-restaurant"}),
+        (
+            "add_to_cart",
+            {
+                "restaurant_id": str(mcp_data["restaurant_id"]),
+                "dish_id": str(mcp_data["dish_id"]),
+                "quantity": -1,
+            },
+        ),
+        ("view_cart", {"unexpected": True}),
+        ("preview_order", {"unexpected": True}),
+        ("acknowledge_high_value_order", {"confirmation_id": "invalid"}),
+        ("place_order", {"confirmation_id": "invalid"}),
+        ("track_order", {"order_id": "not-a-uuid"}),
+        ("cancel_order", {"order_id": "not-a-uuid"}),
+    ]
+    unexpected_calls = [
+        ("search_restaurants", {"unexpected": True}),
+        (
+            "get_menu",
+            {"restaurant_id": str(mcp_data["restaurant_id"]), "unexpected": True},
+        ),
+        (
+            "add_to_cart",
+            {
+                "restaurant_id": str(mcp_data["restaurant_id"]),
+                "dish_id": str(mcp_data["dish_id"]),
+                "quantity": 1,
+                "unexpected": True,
+            },
+        ),
+        (
+            "acknowledge_high_value_order",
+            {"confirmation_id": "x" * 48, "unexpected": True},
+        ),
+        ("place_order", {"confirmation_id": "x" * 48, "unexpected": True}),
+        ("track_order", {"order_id": str(uuid4()), "unexpected": True}),
+        ("cancel_order", {"order_id": str(uuid4()), "unexpected": True}),
+    ]
+
+    async def workflow(session: ClientSession, _):
+        for name, arguments in invalid_calls:
+            result = await session.call_tool(name, arguments)
+            assert result.is_error, name
+        for name, arguments in unexpected_calls:
+            result = await session.call_tool(name, arguments)
+            assert result.is_error, name
+            assert any(
+                "Unexpected tool argument(s)" in item.text
+                for item in result.content
+                if hasattr(item, "text")
+            ), name
+
+    asyncio.run(
+        _with_mcp_session(remote_mcp_url, mcp_data["token"], workflow)
+    )
+
+
+def test_remote_mcp_rejects_unexpected_arguments_for_no_argument_tools(
+    remote_mcp_url: str, mcp_data: dict[str, object]
+) -> None:
+    async def workflow(session: ClientSession, _):
+        for name in ("view_cart", "preview_order"):
+            result = await session.call_tool(name, {"unexpected": True})
+            assert result.is_error, name
 
     asyncio.run(
         _with_mcp_session(remote_mcp_url, mcp_data["token"], workflow)
@@ -607,6 +1274,10 @@ def test_remote_mcp_enforces_cart_and_order_ownership(
 def test_remote_mcp_confirmation_expires_and_is_bound_to_user_and_cart(
     remote_mcp_url: str, mcp_data: dict[str, object]
 ) -> None:
+    with Session(mcp_data["engine"]) as db:
+        db.get(Dish, mcp_data["dish_id"]).price = Decimal("2000.01")
+        db.commit()
+
     async def create_preview(session: ClientSession, _):
         await session.call_tool(
             "add_to_cart",
@@ -649,6 +1320,11 @@ def test_remote_mcp_confirmation_expires_and_is_bound_to_user_and_cart(
             "place_order", {"confirmation_id": confirmation_id}
         )
         assert result.is_error
+        expired_acknowledgement = await session.call_tool(
+            "acknowledge_high_value_order",
+            {"confirmation_id": confirmation_id},
+        )
+        assert expired_acknowledgement.is_error
 
     asyncio.run(_with_mcp_session(remote_mcp_url, mcp_data["token"], expired_call))
 
@@ -681,6 +1357,146 @@ def test_remote_mcp_cart_change_invalidates_confirmation(
         assert placed.is_error
 
     asyncio.run(_with_mcp_session(remote_mcp_url, mcp_data["token"], workflow))
+
+
+@pytest.mark.parametrize(
+    ("target", "stage"),
+    [
+        ("restaurant", "before_add"),
+        ("restaurant", "before_preview"),
+        ("restaurant", "before_place"),
+        ("dish", "before_add"),
+        ("dish", "before_preview"),
+        ("dish", "before_place"),
+    ],
+)
+def test_remote_mcp_availability_changes_block_unsafe_cart_or_order(
+    remote_mcp_url: str,
+    mcp_data: dict[str, object],
+    target: str,
+    stage: str,
+) -> None:
+    async def workflow(session: ClientSession, _):
+        menu = await session.call_tool(
+            "get_menu", {"restaurant_id": str(mcp_data["restaurant_id"])}
+        )
+        assert not menu.is_error
+        assert str(mcp_data["dish_id"]) in {
+            row["id"] for row in _result_content(menu)["items"]
+        }
+
+        if target == "restaurant" and stage == "before_add":
+            with Session(mcp_data["engine"]) as db:
+                db.get(Restaurant, mcp_data["restaurant_id"]).is_open = False
+                db.commit()
+            rejected = await session.call_tool(
+                "add_to_cart",
+                {
+                    "restaurant_id": str(mcp_data["restaurant_id"]),
+                    "dish_id": str(mcp_data["dish_id"]),
+                    "quantity": 1,
+                },
+            )
+            assert rejected.is_error
+            assert _result_content(await session.call_tool("view_cart"))["items"] == []
+            return
+
+        if target == "dish" and stage == "before_add":
+            with Session(mcp_data["engine"]) as db:
+                db.get(Dish, mcp_data["dish_id"]).available = False
+                db.commit()
+            rejected = await session.call_tool(
+                "add_to_cart",
+                {
+                    "restaurant_id": str(mcp_data["restaurant_id"]),
+                    "dish_id": str(mcp_data["dish_id"]),
+                    "quantity": 1,
+                },
+            )
+            assert rejected.is_error
+            assert _result_content(await session.call_tool("view_cart"))["items"] == []
+            return
+
+        added = await session.call_tool(
+            "add_to_cart",
+            {
+                "restaurant_id": str(mcp_data["restaurant_id"]),
+                "dish_id": str(mcp_data["dish_id"]),
+                "quantity": 1,
+            },
+        )
+        assert not added.is_error
+
+        if target == "restaurant":
+            if stage == "before_preview":
+                with Session(mcp_data["engine"]) as db:
+                    db.get(Restaurant, mcp_data["restaurant_id"]).is_open = False
+                    db.commit()
+                rejected = await session.call_tool("preview_order")
+                assert rejected.is_error
+                assert any(
+                    "Restaurant is closed." in item.text
+                    for item in rejected.content
+                    if hasattr(item, "text")
+                )
+                assert len(
+                    _result_content(await session.call_tool("view_cart"))["items"]
+                ) == 1
+                return
+
+            preview = await session.call_tool("preview_order")
+            assert not preview.is_error
+            with Session(mcp_data["engine"]) as db:
+                db.get(Restaurant, mcp_data["restaurant_id"]).is_open = False
+                db.commit()
+            rejected = await session.call_tool(
+                "place_order",
+                {"confirmation_id": _result_content(preview)["confirmation_id"]},
+            )
+            assert rejected.is_error
+            assert any(
+                "Restaurant is closed." in item.text
+                for item in rejected.content
+                if hasattr(item, "text")
+            )
+            assert len(
+                _result_content(await session.call_tool("view_cart"))["items"]
+            ) == 1
+            return
+
+        if stage == "before_preview":
+            with Session(mcp_data["engine"]) as db:
+                db.get(Dish, mcp_data["dish_id"]).available = False
+                db.commit()
+            assert (await session.call_tool("preview_order")).is_error
+            assert len(
+                _result_content(await session.call_tool("view_cart"))["items"]
+            ) == 1
+            return
+
+        preview = await session.call_tool("preview_order")
+        assert not preview.is_error
+        with Session(mcp_data["engine"]) as db:
+            db.get(Dish, mcp_data["dish_id"]).available = False
+            db.commit()
+        rejected = await session.call_tool(
+            "place_order",
+            {"confirmation_id": _result_content(preview)["confirmation_id"]},
+        )
+        assert rejected.is_error
+        assert len(
+            _result_content(await session.call_tool("view_cart"))["items"]
+        ) == 1
+
+    asyncio.run(
+        _with_mcp_session(remote_mcp_url, mcp_data["token"], workflow)
+    )
+    with Session(mcp_data["engine"]) as db:
+        assert db.scalar(
+            select(func.count()).select_from(Order).where(
+                Order.user_id == mcp_data["user_id"]
+            )
+        ) == 0
 
 
 def test_remote_mcp_confirmation_is_single_use_under_concurrent_placement(
@@ -762,7 +1578,75 @@ def test_remote_mcp_high_value_acknowledgement_thresholds(
             assert not acknowledgement.is_error
         placed = await session.call_tool("place_order", arguments)
         assert not placed.is_error
+        if high_value:
+            replayed_acknowledgement = await session.call_tool(
+                "acknowledge_high_value_order",
+                {"confirmation_id": preview_data["confirmation_id"]},
+            )
+            assert replayed_acknowledgement.is_error
 
     asyncio.run(
         _with_mcp_session(remote_mcp_url, mcp_data["token"], workflow)
     )
+
+
+def test_remote_mcp_high_value_acknowledgement_is_user_bound(
+    remote_mcp_url: str, mcp_data: dict[str, object]
+) -> None:
+    with Session(mcp_data["engine"]) as db:
+        db.get(Dish, mcp_data["dish_id"]).price = Decimal("2000.01")
+        db.commit()
+
+    async def create_preview(session: ClientSession, _):
+        added = await session.call_tool(
+            "add_to_cart",
+            {
+                "restaurant_id": str(mcp_data["restaurant_id"]),
+                "dish_id": str(mcp_data["dish_id"]),
+                "quantity": 1,
+            },
+        )
+        assert not added.is_error
+        preview = await session.call_tool("preview_order")
+        assert not preview.is_error
+        return _result_content(preview)["confirmation_id"]
+
+    confirmation_id = asyncio.run(
+        _with_mcp_session(remote_mcp_url, mcp_data["token"], create_preview)
+    )
+
+    async def wrong_user_acknowledgement(session: ClientSession, _):
+        acknowledgement = await session.call_tool(
+            "acknowledge_high_value_order",
+            {"confirmation_id": confirmation_id},
+        )
+        assert acknowledgement.is_error
+
+    asyncio.run(
+        _with_mcp_session(
+            remote_mcp_url, mcp_data["other_token"], wrong_user_acknowledgement
+        )
+    )
+
+    async def owner_acknowledgement_and_placement(session: ClientSession, _):
+        acknowledgement = await session.call_tool(
+            "acknowledge_high_value_order",
+            {"confirmation_id": confirmation_id},
+        )
+        assert not acknowledgement.is_error
+        placed = await session.call_tool(
+            "place_order", {"confirmation_id": confirmation_id}
+        )
+        assert not placed.is_error
+
+    asyncio.run(
+        _with_mcp_session(
+            remote_mcp_url, mcp_data["token"], owner_acknowledgement_and_placement
+        )
+    )
+    with Session(mcp_data["engine"]) as db:
+        assert db.scalar(
+            select(func.count()).select_from(Order).where(
+                Order.user_id == mcp_data["user_id"]
+            )
+        ) == 1

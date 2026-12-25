@@ -25,6 +25,7 @@ import { DefaultChatTransport, type UIMessage } from "ai";
 import { useChat } from "@ai-sdk/react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { UNSUPPORTED_ALLERGEN_CLEAR_WARNING } from "@/lib/allergen-safety";
 import {
   FormEvent,
   useCallback,
@@ -531,7 +532,10 @@ export function CommerceDashboard() {
     useState<AdditionalDietaryFilter>("profile");
   const [profileError, setProfileError] = useState("");
   const [allergenSafety, setAllergenSafety] = useState<boolean | null>(null);
+  const [unsupportedAllergens, setUnsupportedAllergens] = useState<string[]>([]);
   const [allergenSafetyError, setAllergenSafetyError] = useState("");
+  const [allergenClearBusy, setAllergenClearBusy] = useState(false);
+  const [allergenClearStatus, setAllergenClearStatus] = useState("");
   const [cart, setCart] = useState<Cart | null>(null);
   const [cartError, setCartError] = useState("");
   const [loadingCart, setLoadingCart] = useState(false);
@@ -564,6 +568,7 @@ export function CommerceDashboard() {
   const [chatInput, setChatInput] = useState("");
   const {
     messages,
+    setMessages,
     sendMessage,
     status: chatStatus,
     error: chatError,
@@ -698,10 +703,19 @@ export function CommerceDashboard() {
         router.replace("/login");
         return;
       }
-      if (!response.ok || !isRecord(payload) || typeof payload.blocked !== "boolean") {
+      if (
+        !response.ok ||
+        !isRecord(payload) ||
+        typeof payload.blocked !== "boolean" ||
+        !Array.isArray(payload.unsupported_allergens) ||
+        !payload.unsupported_allergens.every(
+          (item) => typeof item === "string",
+        )
+      ) {
         throw new Error(errorDetail(payload, "Allergen safety could not be verified."));
       }
       setAllergenSafety(payload.blocked);
+      setUnsupportedAllergens(payload.unsupported_allergens);
       setAllergenSafetyError("");
       if (payload.blocked) {
         setPreview(null);
@@ -716,6 +730,59 @@ export function CommerceDashboard() {
       );
     }
   }, [router]);
+
+  async function clearUnsupportedAllergenBlock() {
+    if (allergenSafety !== true || allergenClearBusy) return;
+    if (!window.confirm(UNSUPPORTED_ALLERGEN_CLEAR_WARNING)) return;
+
+    setAllergenClearBusy(true);
+    setAllergenClearStatus("");
+    try {
+      const response = await fetch("/api/auth/allergen-safety", {
+        method: "DELETE",
+        cache: "no-store",
+      });
+      const payload = await readJson(response);
+      if (
+        response.status === 401
+      ) {
+        router.replace("/login");
+        return;
+      }
+      if (
+        !response.ok ||
+        !isRecord(payload) ||
+        payload.blocked !== false ||
+        !Array.isArray(payload.unsupported_allergens) ||
+        payload.unsupported_allergens.length !== 0
+      ) {
+        throw new Error(
+          errorDetail(payload, "The unsupported-allergen block could not be cleared."),
+        );
+      }
+      setAllergenSafety(false);
+      setUnsupportedAllergens([]);
+      setMessages([]);
+      setChatInput("");
+      setPreview(null);
+      setNeedsHighValueAck(false);
+      setRestaurantResults([]);
+      setRestaurantSearchAttempted(false);
+      setRestaurantSearchError("");
+      setAllergenClearStatus(
+        "A new chat has started. The unsupported-allergen block was cleared at your request. Our data cannot verify this allergen, so do not rely on this system to check for it.",
+      );
+      await Promise.all([refreshCart(), refreshOrders()]);
+    } catch (error) {
+      setAllergenClearStatus(
+        error instanceof Error
+          ? error.message
+          : "The unsupported-allergen block could not be cleared.",
+      );
+    } finally {
+      setAllergenClearBusy(false);
+    }
+  }
 
   useEffect(() => {
     let active = true;
@@ -1193,6 +1260,32 @@ export function CommerceDashboard() {
               Retry
             </button>
           )}
+          {allergenSafety === true && (
+            <>
+              <span>
+                Unsupported allergen block:{" "}
+                {unsupportedAllergens.length > 0
+                  ? unsupportedAllergens.join(", ")
+                  : "the saved allergen restriction"}
+                .
+              </span>
+              <button
+                className="text-button"
+                disabled={allergenClearBusy}
+                onClick={() => void clearUnsupportedAllergenBlock()}
+              >
+                {allergenClearBusy
+                  ? "Starting a new chat…"
+                  : "Clear block and start a new chat"}
+              </button>
+            </>
+          )}
+        </div>
+      )}
+      {allergenClearStatus && (
+        <div className="safety-banner" role="status">
+          <span className="status-dot" aria-hidden="true" />
+          {allergenClearStatus}
         </div>
       )}
 

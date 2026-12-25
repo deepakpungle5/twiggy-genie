@@ -2,13 +2,15 @@ from datetime import timedelta
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
+from app.core.config import settings
 from app.core.dependencies import get_authenticated_user_id
 from app.core.database import session_scope
 from app.core.passwords import hash_password, verify_password
+from app.core.rate_limit import RateLimitPolicy, enforce_rate_limits
 from app.core.security import create_access_token
 from app.models import User
 from app.schemas.evaluation import (
@@ -21,6 +23,7 @@ from app.schemas.evaluation import (
 )
 from app.services.allergen_safety import (
     add_unsupported_allergens,
+    clear_unsupported_allergens,
     get_unsupported_allergens,
 )
 from app.services.profile import require_dataset_city
@@ -31,26 +34,43 @@ LOGIN_FAILURE = "Email or password is incorrect."
 
 
 @router.post("/signup", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
-def signup(request: SignupRequest) -> TokenResponse:
-    salt, digest = hash_password(request.password)
+def signup(payload: SignupRequest, request: Request) -> TokenResponse:
+    enforce_rate_limits(
+        request,
+        (
+            RateLimitPolicy(
+                scope="signup_ip",
+                subject=None,
+                limit=settings.signup_rate_limit_requests,
+                window_seconds=settings.rate_limit_window_seconds,
+            ),
+            RateLimitPolicy(
+                scope="signup_identity",
+                subject=payload.email.strip().lower(),
+                limit=settings.signup_identity_rate_limit_requests,
+                window_seconds=settings.rate_limit_window_seconds,
+            ),
+        ),
+    )
+    salt, digest = hash_password(payload.password)
     with session_scope() as db:
-        city = require_dataset_city(db, request.city)
+        city = require_dataset_city(db, payload.city)
         if db.scalar(
-            select(User.id).where(func.lower(User.email) == request.email).limit(1)
+            select(User.id).where(func.lower(User.email) == payload.email).limit(1)
         ):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="An account with this email already exists.",
             )
         user = User(
-            email=request.email,
+            email=payload.email,
             password_salt=salt,
             password_hash=digest,
-            address=request.address,
-            diet=request.diet,
-            allergens=request.allergens,
+            address=payload.address,
+            diet=payload.diet,
+            allergens=payload.allergens,
             city=city,
-            budget=request.budget,
+            budget=payload.budget,
         )
         db.add(user)
         try:
@@ -67,13 +87,30 @@ def signup(request: SignupRequest) -> TokenResponse:
 
 
 @router.post("/login", response_model=TokenResponse)
-def login(request: LoginRequest) -> TokenResponse:
+def login(payload: LoginRequest, request: Request) -> TokenResponse:
+    enforce_rate_limits(
+        request,
+        (
+            RateLimitPolicy(
+                scope="login_ip",
+                subject=None,
+                limit=settings.login_rate_limit_requests,
+                window_seconds=settings.rate_limit_window_seconds,
+            ),
+            RateLimitPolicy(
+                scope="login_identity",
+                subject=payload.email.strip().lower(),
+                limit=settings.login_identity_rate_limit_requests,
+                window_seconds=settings.rate_limit_window_seconds,
+            ),
+        ),
+    )
     with session_scope() as db:
         user = db.scalar(
-            select(User).where(func.lower(User.email) == request.email).limit(1)
+            select(User).where(func.lower(User.email) == payload.email).limit(1)
         )
         authenticated = verify_password(
-            request.password,
+            payload.password,
             user.password_salt if user is not None else None,
             user.password_hash if user is not None else None,
         )
@@ -124,6 +161,18 @@ def update_allergen_safety(
         unsupported = add_unsupported_allergens(
             db, user_id, request.unsupported_allergens
         )
+    return ChatAllergenSafetyResponse(
+        unsupported_allergens=unsupported,
+        blocked=bool(unsupported),
+    )
+
+
+@router.delete("/allergen-safety", response_model=ChatAllergenSafetyResponse)
+def clear_allergen_safety(
+    user_id: Annotated[UUID, Depends(get_authenticated_user_id)],
+) -> ChatAllergenSafetyResponse:
+    with session_scope() as db:
+        unsupported = clear_unsupported_allergens(db, user_id)
     return ChatAllergenSafetyResponse(
         unsupported_allergens=unsupported,
         blocked=bool(unsupported),

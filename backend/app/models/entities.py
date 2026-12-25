@@ -59,6 +59,19 @@ class User(Base):
     orders: Mapped[list["Order"]] = relationship(back_populates="user")
 
 
+class RateLimitBucket(Base):
+    __tablename__ = "rate_limit_buckets"
+    __table_args__ = (
+        CheckConstraint("request_count > 0", name="request_count_positive"),
+        Index("ix_rate_limit_buckets_expires_at", "expires_at"),
+    )
+
+    scope: Mapped[str] = mapped_column(String(40), primary_key=True)
+    subject_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    request_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 class Restaurant(Base):
     __tablename__ = "restaurants"
     __table_args__ = (
