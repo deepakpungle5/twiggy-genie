@@ -71,9 +71,29 @@ describe("framework-independent Twiggy agent rules", () => {
     expect(isExplicitHighValueAcknowledgement("yes")).toBe(false);
   });
 
-  it("recognizes preview requests without treating a plain yes as a preview", () => {
-    expect(isOrderPreviewRequest("Please preview my cart")).toBe(true);
-    expect(isOrderPreviewRequest("I'm ready to place the order")).toBe(true);
+  it.each([
+    "Do not place an order.",
+    "I don't want to place an order.",
+    "Explain how ordering works.",
+    "Can you help me understand vegetarian food ordering?",
+    "Do not add anything to my cart or place an order.",
+    "Hello, can you introduce yourself?",
+    "How does vegetarian ordering work?",
+  ])("does not infer preview intent from informational or negative text: %s", (text) => {
+    expect(isOrderPreviewRequest(text)).toBe(false);
+  });
+
+  it.each([
+    "Preview my cart.",
+    "Review my order before checkout.",
+    "Show me the checkout summary.",
+    "Checkout my cart.",
+    "I'm ready to place the order.",
+  ])("recognizes an explicit preview or checkout request: %s", (text) => {
+    expect(isOrderPreviewRequest(text)).toBe(true);
+  });
+
+  it("does not treat a bare yes as preview intent", () => {
     expect(isOrderPreviewRequest("yes")).toBe(false);
   });
 

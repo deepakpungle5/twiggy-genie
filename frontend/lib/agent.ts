@@ -1,6 +1,7 @@
 import { createMCPClient, type MCPClient } from "@ai-sdk/mcp";
+import { createGoogleGenerativeAI } from "@ai-sdk/google";
 import { createOpenAI } from "@ai-sdk/openai";
-import type { ModelMessage, ToolSet } from "ai";
+import type { LanguageModel, ModelMessage, ToolSet } from "ai";
 
 export const ALLOWED_AGENT_TOOLS = [
   "search_restaurants",
@@ -69,6 +70,51 @@ export type ParsedChat = {
   userTexts: string[];
   latestUserText: string;
 };
+
+export type AgentDiagnosticEvent = {
+  phase: string;
+  durationMs: number;
+  status: "success" | "failure";
+  toolName?: string;
+  errorType?: string;
+  provider?: string;
+  modelId?: string;
+  httpStatus?: number;
+  googleErrorCode?: number;
+  googleErrorStatus?: string;
+  errorCategory?: string;
+  safeErrorMessage?: string;
+};
+
+export type AgentDiagnosticReporter = (event: AgentDiagnosticEvent) => void;
+
+async function measureAgentPhase<T>(
+  report: AgentDiagnosticReporter | undefined,
+  phase: string,
+  operation: () => T | PromiseLike<T>,
+  toolName?: string,
+): Promise<T> {
+  const startedAt = performance.now();
+  try {
+    const result = await operation();
+    report?.({
+      phase,
+      durationMs: Math.round(performance.now() - startedAt),
+      status: "success",
+      ...(toolName ? { toolName } : {}),
+    });
+    return result;
+  } catch (error) {
+    report?.({
+      phase,
+      durationMs: Math.round(performance.now() - startedAt),
+      status: "failure",
+      ...(toolName ? { toolName } : {}),
+      errorType: error instanceof Error ? error.name : "UnknownError",
+    });
+    throw error;
+  }
+}
 
 export class CartRestrictionConflictError extends Error {
   constructor() {
@@ -181,11 +227,21 @@ export function isExplicitHighValueAcknowledgement(text: string) {
 
 export function isOrderPreviewRequest(text: string) {
   return (
-    /\b(?:preview|review)\s+(?:my\s+)?(?:cart|order)\b/i.test(text) ||
-    /\b(?:checkout|place|submit)\s+(?:(?:the|my|a|an)\s+)?(?:order|cart)\b/i.test(
+    /^\s*(?:(?:please|can you|could you|would you)\s+)*(?:preview|review|show|display)\s+(?:(?:me|my|the)\s+)*(?:cart|order)\b/i.test(
       text,
     ) ||
-    /\bi(?:'m| am)\s+ready\s+to\s+(?:order|place)\b/i.test(text)
+    /^\s*(?:(?:please|can you|could you|would you)\s+)*(?:show|display)\s+(?:(?:me|my|the)\s+)*checkout\s+(?:summary|details)\b/i.test(
+      text,
+    ) ||
+    /^\s*(?:(?:please|can you|could you|would you)\s+)*(?:go to|proceed to|start|begin|open)\s+checkout\b/i.test(
+      text,
+    ) ||
+    /^\s*(?:(?:please|can you|could you|would you)\s+)*(?:checkout|place|submit)\s+(?:(?:the|my|a|an)\s+)?(?:order|cart)\b/i.test(
+      text,
+    ) ||
+    /^\s*i(?:'m| am)\s+ready\s+to\s+(?:checkout|(?:place|submit)\s+(?:(?:the|my)\s+)?order)\b/i.test(
+      text,
+    )
   );
 }
 
@@ -355,8 +411,17 @@ function isMcpToolFailure(value: unknown) {
 export async function createAgentTools(
   client: MCPClient,
   chatAllergens: string[],
+  report?: AgentDiagnosticReporter,
+  callbacks?: {
+    onToolExecutionStart?: () => void;
+    onSideEffectStart?: () => void;
+  },
 ): Promise<{ tools: ToolSet; enforcedAllergens: string[] }> {
-  const remoteTools = await client.tools();
+  const remoteTools = await measureAgentPhase(
+    report,
+    "mcp_tool_registration",
+    () => client.tools(),
+  );
   for (const name of ALLOWED_AGENT_TOOLS) {
     if (!remoteTools[name] || typeof remoteTools[name].execute !== "function") {
       throw new Error(`Required MCP tool is unavailable: ${name}`);
@@ -365,7 +430,12 @@ export async function createAgentTools(
 
   const cartTool = remoteTools.view_cart;
   const addTool = remoteTools.add_to_cart;
-  const initialCart = await cartTool.execute({});
+  const initialCart = await measureAgentPhase(
+    report,
+    "mcp_cart_read",
+    () => cartTool.execute({}),
+    "view_cart",
+  );
   if (isMcpToolFailure(initialCart)) {
     throw new Error("MCP could not read the user's cart.");
   }
@@ -376,6 +446,7 @@ export async function createAgentTools(
   const known = new Set(existing);
   const missing = chatAllergens.filter((allergen) => !known.has(allergen));
   if (missing.length > 0) {
+    callbacks?.onSideEffectStart?.();
     try {
       const updateResult = await addTool.execute({
         mode: "set",
@@ -412,31 +483,91 @@ export async function createAgentTools(
 
   for (const name of ALLOWED_AGENT_TOOLS) {
     const remoteTool = remoteTools[name];
+    const execute = (
+      input: unknown,
+      options: Parameters<typeof remoteTool.execute>[1],
+    ) => {
+      callbacks?.onToolExecutionStart?.();
+      return measureAgentPhase(
+        report,
+        "mcp_tool_execution",
+        () =>
+          remoteTool.execute(
+            name === "search_restaurants" ||
+              name === "get_menu" ||
+              name === "add_to_cart"
+              ? withAllergenRestrictions(input, enforcedAllergens)
+              : input,
+            options,
+          ),
+        name,
+      );
+    };
     if (name === "search_restaurants" || name === "get_menu" || name === "add_to_cart") {
       selected[name] = {
         ...remoteTool,
-        execute: (input: unknown, options: Parameters<typeof remoteTool.execute>[1]) =>
-          remoteTool.execute(
-            withAllergenRestrictions(input, enforcedAllergens),
-            options,
-          ),
+        execute,
       };
     } else {
-      selected[name] = remoteTool;
+      selected[name] = { ...remoteTool, execute };
     }
   }
 
   return { tools: selected as ToolSet, enforcedAllergens };
 }
 
-export function createLanguageModel() {
+export class LanguageModelConfigurationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "LanguageModelConfigurationError";
+  }
+}
+
+const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
+
+function createGoogleLanguageModel(modelId: string): LanguageModel {
   const apiKey = process.env.LLM_API_KEY;
-  const modelId = process.env.LLM_MODEL;
+  if (!apiKey?.trim()) {
+    throw new LanguageModelConfigurationError(
+      "The language model is not configured.",
+    );
+  }
+  if (process.env.LLM_BASE_URL) {
+    throw new LanguageModelConfigurationError(
+      'LLM_BASE_URL cannot be used with LLM_PROVIDER="google".',
+    );
+  }
+
+  const provider = createGoogleGenerativeAI({ apiKey: apiKey.trim() });
+  return provider(modelId);
+}
+
+export function createLanguageModel(): LanguageModel {
+  const providerName = process.env.LLM_PROVIDER?.trim() || "google";
+  if (providerName !== "openai" && providerName !== "google") {
+    throw new LanguageModelConfigurationError(
+      'LLM_PROVIDER must be "openai" or "google".',
+    );
+  }
+
+  const apiKey = process.env.LLM_API_KEY;
+  const configuredModelId = process.env.LLM_MODEL;
+  const modelId = configuredModelId?.trim()
+    ? configuredModelId
+    : providerName === "google"
+      ? DEFAULT_GEMINI_MODEL
+      : undefined;
   if (!apiKey?.trim() || !modelId?.trim()) {
-    throw new Error("The language model is not configured.");
+    throw new LanguageModelConfigurationError(
+      "The language model is not configured.",
+    );
   }
 
   const baseURL = process.env.LLM_BASE_URL;
+  if (providerName === "google") {
+    return createGoogleLanguageModel(modelId);
+  }
+
   if (baseURL) {
     const url = new URL(baseURL);
     const isLoopback = ["localhost", "127.0.0.1", "::1"].includes(
@@ -458,7 +589,32 @@ export function createLanguageModel() {
     apiKey: apiKey.trim(),
     ...(baseURL ? { baseURL: baseURL.replace(/\/+$/, "") } : {}),
   });
-  return provider(modelId.trim());
+  return provider(modelId);
+}
+
+export function createFallbackLanguageModel(): LanguageModel | undefined {
+  const providerName = process.env.LLM_PROVIDER?.trim() || "google";
+  if (providerName !== "openai" && providerName !== "google") {
+    throw new LanguageModelConfigurationError(
+      'LLM_PROVIDER must be "openai" or "google".',
+    );
+  }
+  if (providerName !== "google") return undefined;
+
+  const fallbackModelId = process.env.LLM_FALLBACK_MODEL?.trim();
+  if (!fallbackModelId) return undefined;
+
+  const configuredPrimaryModelId = process.env.LLM_MODEL;
+  const primaryModelId = configuredPrimaryModelId?.trim()
+    ? configuredPrimaryModelId
+    : DEFAULT_GEMINI_MODEL;
+  if (fallbackModelId === primaryModelId) {
+    throw new LanguageModelConfigurationError(
+      "LLM_FALLBACK_MODEL must differ from LLM_MODEL.",
+    );
+  }
+
+  return createGoogleLanguageModel(fallbackModelId);
 }
 
 export const AGENT_SYSTEM_PROMPT = `You are Twiggy Genie, a careful food-ordering assistant.

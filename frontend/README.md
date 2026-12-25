@@ -17,9 +17,36 @@ secrets in browser code or `NEXT_PUBLIC_*` variables.
 | `BACKEND_URL` | FastAPI HTTP(S) origin; code rejects paths other than `/`. | Yes, for backend-proxy routes. | Yes |
 | `MCP_SERVER_URL` | MCP endpoint; path must be `/mcp` or `/mcp/`. Remote HTTP is rejected; HTTPS is required except loopback development. | Yes, for chat tools. | Yes |
 | `CONFIRMATION_SECRET` | Key material for AES-GCM encrypted, session-bound order-preview cookies; at least 32 characters. | Yes, for secure preview/confirmation flows. | Yes |
-| `LLM_API_KEY` | Provider credential used by the server-side chat model. | Yes, for live chat. | Yes |
-| `LLM_MODEL` | Provider model identifier. | Yes, for live chat. | Yes |
-| `LLM_BASE_URL` | Optional OpenAI-compatible model endpoint; non-loopback HTTP is rejected. | No; only when using a custom endpoint. | Yes |
+| `LLM_PROVIDER` | Chat provider: `google` (default) or `openai`. | No; defaults to `google`. | Yes |
+| `LLM_API_KEY` | OpenAI or Google provider credential used by the server-side chat model. | Yes, for live chat. | Yes |
+| `LLM_MODEL` | Provider-specific model ID. Defaults to `gemini-3.8-flash` with Google; required for OpenAI. | No for Google; yes for OpenAI. | Yes |
+| `LLM_FALLBACK_MODEL` | Explicit optional Google fallback model ID; unset disables automatic fallback. | No. | Yes |
+| `LLM_BASE_URL` | Optional custom OpenAI-compatible endpoint; non-loopback HTTP is rejected. Not supported with `LLM_PROVIDER=google`. | No; OpenAI only. | Yes |
+
+The default chat provider is now Google Gemini, using the stable
+[`gemini-3.8-flash` model](https://aistudio.google.com/docs/models/gemini-3.8-flash.md).
+The Google provider uses `LLM_API_KEY`; if `LLM_MODEL` is unset, it selects
+`gemini-3.8-flash`. Gemini 3.8 Flash supports function calling used by the chat
+agent. To keep using OpenAI, explicitly set `LLM_PROVIDER=openai` and provide an
+OpenAI model ID in `LLM_MODEL`; optional `LLM_BASE_URL` remains OpenAI-only.
+A non-empty `LLM_BASE_URL` with Google is a configuration error. Restart the
+Next.js development server after changing provider or model environment
+variables so the server reloads them.
+
+Automatic fallback is opt-in and Google-only. Set `LLM_FALLBACK_MODEL` to an
+explicit model ID that is available to your Google API project and supports
+streaming function calls. There is no built-in fallback model. The runner makes
+at most one fallback attempt, only for transient provider HTTP statuses
+`408`, `429`, `500`, `502`, `503`, or `504`, or when no user-visible text or
+tool activity arrives within 15 seconds. Fallback is allowed only before
+visible output, tool activity, or side effects begin. It never falls back for
+authentication, permission, invalid-request, or configuration errors, or after
+a tool/side effect has started. The official
+[Gemini 3.6 Flash documentation](https://aistudio.google.com/docs/models/gemini-3.6-flash)
+lists `gemini-3.6-flash` as stable and supports function calling; this does not
+guarantee access for every API project. Configure the fallback explicitly only
+after verifying project access, then restart Next.js.
+The fallback ID must differ from the primary `LLM_MODEL`.
 
 `APP_ORIGIN` must be the browser-visible frontend origin. `BACKEND_URL` must
 point to the backend API origin. `MCP_SERVER_URL` must point to the same backend

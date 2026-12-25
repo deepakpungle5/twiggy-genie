@@ -10,6 +10,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@ai-sdk/google": "4.0.149",
     "@ai-sdk/mcp": "^2.0.121",
     "@ai-sdk/openai": "^4.0.143",
     "@ai-sdk/react": "^4.0.212",
