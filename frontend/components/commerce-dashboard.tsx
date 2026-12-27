@@ -26,6 +26,7 @@ import { useChat } from "@ai-sdk/react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { UNSUPPORTED_ALLERGEN_CLEAR_WARNING } from "@/lib/allergen-safety";
+import { boundUIChatHistory } from "@/lib/chat-history";
 import {
   FormEvent,
   useCallback,
@@ -524,7 +525,18 @@ function compatibleHit(
 export function CommerceDashboard() {
   const router = useRouter();
   const transport = useMemo(
-    () => new DefaultChatTransport({ api: "/api/chat" }),
+    () =>
+      new DefaultChatTransport({
+        api: "/api/chat",
+        prepareSendMessagesRequest({ messages, body }) {
+          return {
+            body: {
+              ...(body ?? {}),
+              messages: boundUIChatHistory(messages, undefined, body ?? {}),
+            },
+          };
+        },
+      }),
     [],
   );
   const [profile, setProfile] = useState<UserProfile | null>(null);

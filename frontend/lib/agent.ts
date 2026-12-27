@@ -2,6 +2,10 @@ import { createMCPClient, type MCPClient } from "@ai-sdk/mcp";
 import { createGoogleGenerativeAI } from "@ai-sdk/google";
 import { createOpenAI } from "@ai-sdk/openai";
 import type { LanguageModel, ModelMessage, ToolSet } from "ai";
+import {
+  boundModelChatHistory,
+  ChatHistoryBudgetError,
+} from "@/lib/chat-history";
 
 export const ALLOWED_AGENT_TOOLS = [
   "search_restaurants",
@@ -257,7 +261,6 @@ export function parseChatPayload(value: unknown): ParsedChat | null {
 
   const messages: ModelMessage[] = [];
   const userTexts: string[] = [];
-  let totalCharacters = 0;
 
   const rawMessages: unknown[] = value.messages;
   for (const candidate of rawMessages) {
@@ -284,10 +287,6 @@ export function parseChatPayload(value: unknown): ParsedChat | null {
     if (!text || text.length > 6000) {
       return null;
     }
-    totalCharacters += text.length;
-    if (totalCharacters > 24_000) {
-      return null;
-    }
     messages.push({ role: candidate.role, content: text });
     if (candidate.role === "user") {
       userTexts.push(text);
@@ -300,8 +299,15 @@ export function parseChatPayload(value: unknown): ParsedChat | null {
     return null;
   }
 
+  let boundedMessages: ModelMessage[];
+  try {
+    boundedMessages = boundModelChatHistory(messages);
+  } catch (error) {
+    if (error instanceof ChatHistoryBudgetError) return null;
+    throw error;
+  }
   return {
-    messages: messages.slice(-20),
+    messages: boundedMessages,
     userTexts,
     latestUserText,
   };

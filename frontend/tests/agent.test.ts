@@ -112,10 +112,29 @@ describe("framework-independent Twiggy agent rules", () => {
     });
 
     expect(parsed?.messages).toEqual([
-      { role: "assistant", content: "Which restaurant?" },
       { role: "user", content: "Show my cart." },
     ]);
     expect(parseChatPayload({ messages: [] })).toBeNull();
+  });
+
+  it("prunes old text history while retaining the complete latest user message", () => {
+    const messages = Array.from({ length: 19 }, (_, index) => [
+      { role: "user", parts: [{ type: "text", text: `Question ${index} `.repeat(60) }] },
+      { role: "assistant", parts: [{ type: "text", text: `Answer ${index} `.repeat(60) }] },
+    ]).flat();
+    messages.push({
+      role: "user",
+      parts: [{ type: "text", text: "LATEST REQUEST ".repeat(100) }],
+    });
+
+    const parsed = parseChatPayload({ messages });
+
+    expect(parsed).not.toBeNull();
+    expect(parsed?.messages.length).toBeLessThanOrEqual(20);
+    expect(parsed?.messages[parsed.messages.length - 1]).toEqual({
+      role: "user",
+      content: "LATEST REQUEST ".repeat(100).trim(),
+    });
   });
 
   it("never includes order execution, preview, or cancellation in the model tool allowlist", () => {

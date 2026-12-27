@@ -105,12 +105,13 @@ function createFakeClient() {
   });
   const searchRestaurants = vi.fn(async () => ({}));
   const addToCart = vi.fn(async () => ({ exclude_allergens: ["dairy"] }));
+  const viewCart = vi.fn(async () => ({ exclude_allergens: [] }));
   const client = {
     tools: vi.fn(async () => ({
       search_restaurants: tool(searchRestaurants),
       get_menu: tool(async () => ({})),
       add_to_cart: tool(addToCart),
-      view_cart: tool(async () => ({ exclude_allergens: [] })),
+      view_cart: tool(viewCart),
       track_order: tool(async () => ({})),
       place_order: tool(async () => ({})),
       preview_order: tool(async () => ({})),
@@ -118,7 +119,7 @@ function createFakeClient() {
     })),
     close: vi.fn(async () => {}),
   };
-  return Object.assign(client, { addToCart, searchRestaurants });
+  return Object.assign(client, { addToCart, searchRestaurants, viewCart });
 }
 
 describe("injectable agent runner", () => {
@@ -146,6 +147,23 @@ describe("injectable agent runner", () => {
     expect((await turn.usage).inputTokens).toBe(5);
     await turn.close();
     expect(client.close).toHaveBeenCalledOnce();
+  });
+
+  it("loads the authenticated cart in a new chat with no prior history", async () => {
+    const client = createFakeClient();
+    const turn = await runAgentTurn({
+      accessToken: "test-session",
+      messages: [{ role: "user", content: "Show my cart." }],
+      confirmationStore: new InMemoryConfirmationStore(),
+      model: createModel("Your cart is empty."),
+      createClient: async () => client as unknown as MCPClient,
+    });
+
+    expect(turn.kind).toBe("stream");
+    if (turn.kind !== "stream") return;
+    for await (const part of turn.stream) void part;
+    expect(client.viewCart).toHaveBeenCalledOnce();
+    await turn.close();
   });
 
   it.each([429, 503])(

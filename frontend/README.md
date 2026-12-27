@@ -7,9 +7,10 @@ cookie and are never returned to client code.
 
 ## Configuration
 
-The app reads these variables on the server. Set them in the hosting
-environment (or in an untracked `.env.local` for development); do not place
-secrets in browser code or `NEXT_PUBLIC_*` variables.
+Set server-only variables in the hosting environment (or in an untracked
+`.env.local` for development); do not place secrets in browser code or
+`NEXT_PUBLIC_*` variables. The chat-history budgets are public build-time
+settings.
 
 | Variable | Purpose | Required | Server-only |
 | --- | --- | --- | --- |
@@ -22,6 +23,15 @@ secrets in browser code or `NEXT_PUBLIC_*` variables.
 | `LLM_MODEL` | Provider-specific model ID. Defaults to `gemini-3.8-flash` with Google; required for OpenAI. | No for Google; yes for OpenAI. | Yes |
 | `LLM_FALLBACK_MODEL` | Explicit optional Google fallback model ID; unset disables automatic fallback. | No. | Yes |
 | `LLM_BASE_URL` | Optional custom OpenAI-compatible endpoint; non-loopback HTTP is rejected. Not supported with `LLM_PROVIDER=google`. | No; OpenAI only. | Yes |
+| `NEXT_PUBLIC_CHAT_HISTORY_MAX_MESSAGES` | Maximum chat-history messages sent per request (default 20, maximum 20). | No. | No |
+| `NEXT_PUBLIC_CHAT_HISTORY_MAX_TOKENS` | Approximate chat-history token budget per request (default 8,000, maximum 8,000). | No. | No |
+
+Chat history is trimmed by complete user turns to the configured message/token
+budget and a 48 KB serialized request-body budget, below the API route's 64 KB
+request-size guard. The latest user message and pending tool interactions are
+never truncated; if they alone exceed the budget, the request fails explicitly.
+Token usage is estimated from serialized UTF-8 size, not provider tokenizer
+counts.
 
 The default chat provider is now Google Gemini, using the stable
 [`gemini-3.8-flash` model](https://aistudio.google.com/docs/models/gemini-3.8-flash.md).
