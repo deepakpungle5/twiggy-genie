@@ -250,6 +250,8 @@ def list_restaurants(
     max_delivery_fee: Decimal | None,
     max_delivery_eta: int | None,
     search: str | None,
+    dish_search: str | None,
+    max_dish_price_exclusive: Decimal | None,
     is_open: bool | None,
     offset: int,
     limit: int,
@@ -287,6 +289,15 @@ def list_restaurants(
                 dish
                 for dish in dishes
                 if dish_is_compatible(dish, "veg", excluded_allergens)
+            ]
+        if dish_search:
+            needle = dish_search.strip().casefold()
+            dishes = [dish for dish in dishes if needle in dish.name.casefold()]
+        if max_dish_price_exclusive is not None:
+            dishes = [
+                dish
+                for dish in dishes
+                if dish.price < max_dish_price_exclusive
             ]
         if not dishes:
             continue

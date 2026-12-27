@@ -200,6 +200,65 @@ def test_restaurant_search_city_cuisine_vegetarian_rating_and_paging(
     assert all(item["city"] == "Mumbai" for item in elsewhere.json()["items"])
 
 
+def test_restaurant_search_filters_dishes_before_pagination(
+    client: TestClient, commerce_data: dict[str, object]
+) -> None:
+    headers = _auth(commerce_data)
+    filters = {
+        "city": "Pune",
+        "search": "Commerce test",
+        "dish_search": "Masala Dosa",
+        "vegetarian": "true",
+        "is_open": "true",
+        "limit": 1,
+    }
+
+    exclusive_boundary = client.get(
+        "/api/restaurants",
+        headers=headers,
+        params={**filters, "max_dish_price_exclusive": "120.00"},
+    )
+    assert exclusive_boundary.status_code == 200
+    assert exclusive_boundary.json()["total"] == 0
+    assert exclusive_boundary.json()["items"] == []
+
+    below_boundary = client.get(
+        "/api/restaurants",
+        headers=headers,
+        params={**filters, "max_dish_price_exclusive": "120.01"},
+    )
+    assert below_boundary.status_code == 200
+    body = below_boundary.json()
+    assert body["total"] == 1
+    assert len(body["items"]) == 1
+    assert body["items"][0]["id"] == str(commerce_data["restaurant_id"])
+
+    next_page = client.get(
+        "/api/restaurants",
+        headers=headers,
+        params={
+            **filters,
+            "max_dish_price_exclusive": "120.01",
+            "offset": 1,
+        },
+    )
+    assert next_page.status_code == 200
+    assert next_page.json()["total"] == 1
+    assert next_page.json()["items"] == []
+
+    unavailable_or_profile_incompatible = client.get(
+        "/api/restaurants",
+        headers=headers,
+        params={
+            **filters,
+            "dish_search": "Unavailable Dish",
+            "max_dish_price_exclusive": "201",
+        },
+    )
+    assert unavailable_or_profile_incompatible.status_code == 200
+    assert unavailable_or_profile_incompatible.json()["total"] == 0
+
+
 def test_restaurant_detail_and_filter_options(
     client: TestClient, commerce_data: dict[str, object]
 ) -> None:

@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { FormEvent, useState } from "react";
 
 import { ProfileFields, ProfileFieldsValue } from "@/components/profile-fields";
+import { BrandNavbar } from "@/components/dashboard-ui";
 
 type Props = {
   mode: "login" | "signup";
@@ -83,29 +84,23 @@ export function AuthForm({ mode }: Props) {
   }
 
   return (
-    <main className="auth-shell">
+    <main className="auth-page">
+      <BrandNavbar />
+      <div className="auth-shell">
       <section className="auth-story" aria-label="About Twiggy Genie">
-        <Link className="brand-lockup" href="/">
-          <span className="brand-mark" aria-hidden="true">t</span>
-          <span>Twiggy Genie</span>
-        </Link>
         <div className="story-copy">
           <span className="eyebrow">YOUR TABLE, YOUR RULES</span>
-          <h1>Good food.<br />Thoughtfully found.</h1>
+          <h1>Good food. <span>Thoughtfully found.</span></h1>
           <p>Tell us what you love, what you avoid, and where you are. We’ll take it from there.</p>
         </div>
         <div className="story-foot">
-          <span className="status-dot" />
+          <span className="status-dot" aria-hidden="true" />
           Real menus. Clear choices. Always your call.
         </div>
       </section>
 
       <section className="auth-panel">
         <div className="auth-card">
-          <div className="mobile-brand brand-lockup">
-            <span className="brand-mark" aria-hidden="true">t</span>
-            <span>Twiggy Genie</span>
-          </div>
           <span className="eyebrow">{isSignup ? "LET’S GET STARTED" : "WELCOME BACK"}</span>
           <h2>{isSignup ? "Create your account" : "Sign in to your table"}</h2>
           <p className="auth-intro">
@@ -175,6 +170,7 @@ export function AuthForm({ mode }: Props) {
           </Link>
         </div>
       </section>
+      </div>
     </main>
   );
 }

@@ -4,6 +4,7 @@ import {
   ArrowDown,
   ArrowUp,
   Ban,
+  Bot,
   Check,
   Clock3,
   LoaderCircle,
@@ -16,31 +17,40 @@ import {
   Search,
   Send,
   ShoppingBag,
-  Sparkles,
   Star,
   Utensils,
   X,
 } from "lucide-react";
 import { DefaultChatTransport, type UIMessage } from "ai";
 import { useChat } from "@ai-sdk/react";
-import Link from "next/link";
 import { useRouter } from "next/navigation";
+import {
+  BrandNavbar,
+  CatalogPagination,
+  nextVisibleRestaurantCount,
+  ProfileDetails,
+  RESTAURANT_PAGE_SIZE,
+  visibleCatalogResults,
+} from "@/components/dashboard-ui";
 import { UNSUPPORTED_ALLERGEN_CLEAR_WARNING } from "@/lib/allergen-safety";
 import { boundUIChatHistory } from "@/lib/chat-history";
 import {
   FormEvent,
+  UIEvent,
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 
 type UserProfile = {
   id: string;
+  name: string | null;
   diet: "veg" | "jain" | "eggetarian" | "nonveg";
   allergens: string[];
   city: string;
-  budget: number;
+  budget: number | null;
   email: string | null;
 };
 
@@ -441,8 +451,7 @@ function readToolPart(part: unknown) {
   if (!isRecord(part) || typeof part.type !== "string") return null;
   if (!part.type.startsWith("tool-")) return null;
   const toolName = part.type.slice(5).replaceAll("_", " ");
-  const state = typeof part.state === "string" ? part.state : "started";
-  return { toolName, state, output: part.output };
+  return { toolName, output: part.output };
 }
 
 function parsePreview(value: unknown): Preview | null {
@@ -499,6 +508,15 @@ function currency(value: number) {
   }).format(value);
 }
 
+function formatTimestamp(value: string) {
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp)) return "time unavailable";
+  return new Intl.DateTimeFormat("en-IN", {
+    dateStyle: "medium",
+    timeStyle: "short",
+  }).format(timestamp);
+}
+
 async function readJson(response: Response): Promise<unknown> {
   try {
     return await response.json();
@@ -524,6 +542,8 @@ function compatibleHit(
 
 export function CommerceDashboard() {
   const router = useRouter();
+  const chatThreadRef = useRef<HTMLDivElement>(null);
+  const followLatestMessage = useRef(true);
   const transport = useMemo(
     () =>
       new DefaultChatTransport({
@@ -555,6 +575,7 @@ export function CommerceDashboard() {
   const [preview, setPreview] = useState<Preview | null>(null);
   const [previewError, setPreviewError] = useState("");
   const [previewBusy, setPreviewBusy] = useState(false);
+  const [previewDismissBusy, setPreviewDismissBusy] = useState(false);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [needsHighValueAck, setNeedsHighValueAck] = useState(false);
   const [countdown, setCountdown] = useState(0);
@@ -565,10 +586,19 @@ export function CommerceDashboard() {
   const [cancelError, setCancelError] = useState("");
   const [logoutError, setLogoutError] = useState("");
   const [restaurantQuery, setRestaurantQuery] = useState("");
+  const [dishQuery, setDishQuery] = useState("");
   const [cuisineQuery, setCuisineQuery] = useState("");
   const [minimumRating, setMinimumRating] = useState("");
   const [maximumEta, setMaximumEta] = useState("");
+  const [vegOnly, setVegOnly] = useState(false);
+  const [under300, setUnder300] = useState(false);
+  const [under30Minutes, setUnder30Minutes] = useState(false);
+  const [openNow, setOpenNow] = useState(true);
   const [restaurantResults, setRestaurantResults] = useState<RestaurantHit[]>([]);
+  const [restaurantTotal, setRestaurantTotal] = useState(0);
+  const [visibleRestaurantCount, setVisibleRestaurantCount] =
+    useState(RESTAURANT_PAGE_SIZE);
+  const [activeSidebarTab, setActiveSidebarTab] = useState<"cart" | "profile">("cart");
   const [restaurantSearchAttempted, setRestaurantSearchAttempted] =
     useState(false);
   const [restaurantSearchLoading, setRestaurantSearchLoading] = useState(false);
@@ -582,10 +612,17 @@ export function CommerceDashboard() {
     messages,
     setMessages,
     sendMessage,
+    regenerate,
     status: chatStatus,
     error: chatError,
     clearError: clearChatError,
   } = useChat({ transport });
+  useEffect(() => {
+    const thread = chatThreadRef.current;
+    if (thread && followLatestMessage.current) {
+      thread.scrollTop = thread.scrollHeight;
+    }
+  }, [messages, chatStatus]);
 
   const refreshCart = useCallback(async () => {
     setLoadingCart(true);
@@ -643,22 +680,33 @@ export function CommerceDashboard() {
   }, [router]);
 
   const searchRestaurants = useCallback(
-    async (event?: FormEvent<HTMLFormElement>) => {
+    async (event?: FormEvent<HTMLFormElement>, append = false) => {
       event?.preventDefault();
-      if (!profile || allergenSafety !== false) return;
+      if (!profile || allergenSafety !== false) return false;
       setRestaurantSearchAttempted(true);
       setRestaurantSearchLoading(true);
       setRestaurantSearchError("");
+      if (!append) {
+        setVisibleRestaurantCount(RESTAURANT_PAGE_SIZE);
+        setRestaurantResults([]);
+        setRestaurantTotal(0);
+      }
+      const offset = append ? restaurantResults.length : 0;
       const params = new URLSearchParams({
         city: profile.city,
-        is_open: "true",
-        limit: "20",
+        limit: String(RESTAURANT_PAGE_SIZE),
+        offset: String(offset),
       });
+      if (openNow) params.set("is_open", "true");
       if (restaurantQuery.trim()) params.set("search", restaurantQuery.trim());
+      if (dishQuery.trim()) params.set("dish_search", dishQuery.trim());
       if (cuisineQuery.trim()) params.set("cuisine", cuisineQuery.trim());
       if (minimumRating) params.set("minimum_rating", minimumRating);
-      if (maximumEta) params.set("max_delivery_eta", maximumEta);
+      if (under300) params.set("max_dish_price_exclusive", "300");
+      if (under30Minutes) params.set("max_delivery_eta", "29");
+      else if (maximumEta) params.set("max_delivery_eta", maximumEta);
       if (
+        vegOnly ||
         profile.diet === "veg" ||
         profile.diet === "jain" ||
         additionalDiet === "veg" ||
@@ -680,15 +728,33 @@ export function CommerceDashboard() {
             errorDetail(payload, "Restaurant discovery is unavailable."),
           );
         }
+        const total = finiteNumber(payload.total);
+        const responseOffset = finiteNumber(payload.offset);
+        if (
+          total === null ||
+          !Number.isInteger(total) ||
+          total < 0 ||
+          responseOffset !== offset
+        ) {
+          throw new Error("Restaurant discovery returned invalid pagination details.");
+        }
         const parsed = parseRestaurantHits(payload);
-        setRestaurantResults(parsed);
+        setRestaurantResults((current) =>
+          append ? [...current, ...parsed] : parsed,
+        );
+        setRestaurantTotal(total);
+        return true;
       } catch (error) {
-        setRestaurantResults([]);
+        if (!append) {
+          setRestaurantResults([]);
+          setRestaurantTotal(0);
+        }
         setRestaurantSearchError(
           error instanceof Error
             ? error.message
             : "Restaurant discovery is unavailable.",
         );
+        return false;
       } finally {
         setRestaurantSearchLoading(false);
       }
@@ -697,11 +763,17 @@ export function CommerceDashboard() {
       additionalDiet,
       allergenSafety,
       cuisineQuery,
+      dishQuery,
       maximumEta,
       minimumRating,
+      openNow,
       profile,
       restaurantQuery,
+      restaurantResults.length,
       router,
+      under300,
+      under30Minutes,
+      vegOnly,
     ],
   );
 
@@ -819,12 +891,17 @@ export function CommerceDashboard() {
         ) {
           throw new Error(errorDetail(payload, "Your profile could not be loaded."));
         }
+        const profileName = [payload.name, payload.full_name, payload.display_name].find(
+          (value): value is string =>
+            typeof value === "string" && value.trim().length > 0,
+        );
         setProfile({
           id: payload.id,
+          name: profileName?.trim() ?? null,
           diet: payload.diet as UserProfile["diet"],
           allergens: payload.allergens,
           city: payload.city,
-          budget: finiteNumber(payload.budget) ?? 0,
+          budget: finiteNumber(payload.budget),
           email: typeof payload.email === "string" ? payload.email : null,
         });
         setAdditionalDiet("profile");
@@ -1158,6 +1235,29 @@ export function CommerceDashboard() {
     }
   }
 
+  async function dismissPreview() {
+    if (!preview || previewDismissBusy || confirmBusy || previewBusy) return;
+    setPreviewDismissBusy(true);
+    setPreviewError("");
+    try {
+      const response = await fetch("/api/orders/preview", { method: "DELETE" });
+      const payload = await readJson(response);
+      if (!response.ok || !isRecord(payload) || payload.dismissed !== true) {
+        throw new Error(errorDetail(payload, "The pending preview could not be dismissed."));
+      }
+      setPreview(null);
+      setNeedsHighValueAck(false);
+    } catch (error) {
+      setPreviewError(
+        error instanceof Error
+          ? error.message
+          : "The pending preview could not be dismissed.",
+      );
+    } finally {
+      setPreviewDismissBusy(false);
+    }
+  }
+
   async function cancelOrder(orderId: string) {
     const order = orders.find((item) => item.id === orderId);
     if (!order || !["PLACED", "ACCEPTED"].includes(order.status)) return;
@@ -1208,8 +1308,45 @@ export function CommerceDashboard() {
     const text = chatInput.trim();
     if (!text || chatStatus === "submitted" || chatStatus === "streaming") return;
     setChatInput("");
+    sendChatMessage(text);
+  }
+
+  function sendChatMessage(text: string) {
+    followLatestMessage.current = true;
     clearChatError();
     void sendMessage({ text });
+  }
+
+  async function showMoreRestaurants() {
+    if (restaurantResults.length > visibleRestaurantCount) {
+      setVisibleRestaurantCount((count) =>
+        Math.min(
+          nextVisibleRestaurantCount(count, restaurantTotal),
+          restaurantResults.length,
+        ),
+      );
+      return;
+    }
+    if (restaurantResults.length >= restaurantTotal || restaurantSearchLoading) return;
+    if (await searchRestaurants(undefined, true)) {
+      setVisibleRestaurantCount((count) =>
+        nextVisibleRestaurantCount(count, restaurantTotal),
+      );
+    }
+  }
+
+  function resetVisibleRestaurants() {
+    setVisibleRestaurantCount(RESTAURANT_PAGE_SIZE);
+    setRestaurantResults([]);
+    setRestaurantTotal(0);
+    setRestaurantSearchAttempted(false);
+    setRestaurantSearchError("");
+  }
+
+  function handleChatThreadScroll(event: UIEvent<HTMLDivElement>) {
+    const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
+    followLatestMessage.current =
+      scrollHeight - scrollTop - clientHeight < 72;
   }
 
   if (profileError) {
@@ -1233,19 +1370,27 @@ export function CommerceDashboard() {
 
   return (
     <main className="dashboard-shell">
-      <header className="dashboard-header">
-        <Link className="dashboard-brand" href="/" aria-label="Twiggy Genie home">
-          <span className="brand-mark" aria-hidden="true">t</span>
-          <span>Twiggy Genie</span>
-        </Link>
-        <div className="header-profile">
-          <span className="profile-location"><MapPin size={15} aria-hidden="true" />{profile.city}</span>
-          <span className="profile-diet">{profile.diet} profile</span>
-          <button className="icon-button" onClick={() => void logout()} aria-label="Sign out" title="Sign out">
-            <LogOut size={17} aria-hidden="true" />
-          </button>
+      <BrandNavbar className="dashboard-header">
+        <div className="profile-constraints" aria-label="Your saved food profile">
+          <span className="profile-location"><MapPin size={14} aria-hidden="true" />{profile.city}</span>
+          <span>{profile.diet}</span>
+          <span>
+            Allergens: {profile.allergens.length
+              ? profile.allergens.map((allergen) => allergen.replaceAll("_", " ")).join(", ")
+              : "None"}
+          </span>
+          <span>Budget {profile.budget === null ? "Not provided" : currency(profile.budget)}</span>
         </div>
-      </header>
+        <div className="header-status-pills">
+          <span className="status-pill">
+            <span className="status-indicator status-connected" aria-hidden="true" />
+            Session active
+          </span>
+        </div>
+        <button className="icon-button" onClick={() => void logout()} aria-label="Sign out" title="Sign out">
+          <LogOut size={17} aria-hidden="true" />
+        </button>
+      </BrandNavbar>
       {logoutError && <p className="inline-error header-error" role="alert">{logoutError}</p>}
 
       <section className="dashboard-welcome">
@@ -1255,10 +1400,6 @@ export function CommerceDashboard() {
           <p className="welcome-note">
             Real restaurants and menus from {profile.city}, filtered for your food preferences.
           </p>
-        </div>
-        <div className="welcome-badge">
-          <Sparkles size={18} aria-hidden="true" />
-          <span>Thoughtful choices, always yours</span>
         </div>
       </section>
       {allergenSafety !== false && (
@@ -1301,12 +1442,140 @@ export function CommerceDashboard() {
         </div>
       )}
 
+      <div className="dashboard-grid">
+        <section className="panel chat-panel" aria-labelledby="assistant-title">
+          <div className="panel-heading">
+            <div className="panel-icon"><MessageCircle size={18} aria-hidden="true" /></div>
+            <div>
+              <h2 id="assistant-title">Genie Web Agent</h2>
+              <p>Ask for real restaurants, menus or help with your cart.</p>
+            </div>
+          </div>
+
+          <div
+            className="chat-thread"
+            ref={chatThreadRef}
+            onScroll={handleChatThreadScroll}
+            aria-live="polite"
+            aria-label="Conversation"
+          >
+            {messages.length === 0 ? (
+              <div className="chat-empty">
+                <span className="assistant-avatar"><Bot size={17} aria-hidden="true" /></span>
+                <p>Tell me what you’re in the mood for, or ask to see what’s available nearby.</p>
+                <div className="suggestion-list">
+                  <button onClick={() => sendChatMessage(`Find restaurants in ${profile.city}`)}>
+                    Find restaurants
+                  </button>
+                  <button onClick={() => sendChatMessage("Show me my cart")}>
+                    View my cart
+                  </button>
+                </div>
+              </div>
+            ) : (
+              messages.map((message) => (
+                <ChatMessage
+                  key={message.id}
+                  message={message}
+                  profile={profile}
+                  cartAllergens={cart?.exclude_allergens ?? []}
+                  additionalDiet={additionalDiet}
+                  safetyClear={allergenSafety === false}
+                  onAdd={addToCart}
+                  onLoadMenu={loadMenu}
+                  openMenus={openMenus}
+                  menuLoading={menuLoading}
+                  menuErrors={menuErrors}
+                />
+              ))
+            )}
+            {preview && countdown > 0 && (
+              <div className="chat-order-actions" aria-label="Pending order preview actions">
+                <p>Order preview ready. Confirm only if the details are correct.</p>
+                <div>
+                  <button
+                    className="button button-primary"
+                    type="button"
+                    disabled={confirmBusy || previewDismissBusy || allergenSafety !== false}
+                    onClick={() => void confirmOrder(
+                      needsHighValueAck ? "acknowledge_high_value" : "confirm",
+                    )}
+                  >
+                    {needsHighValueAck
+                      ? `I acknowledge ${currency(preview.total_amount)}`
+                      : "Confirm order"}
+                  </button>
+                  <button
+                    className="button button-secondary"
+                    type="button"
+                    disabled={confirmBusy || previewDismissBusy}
+                    onClick={() => void dismissPreview()}
+                  >
+                    {previewDismissBusy ? "Dismissing preview…" : "Cancel preview"}
+                  </button>
+                </div>
+              </div>
+            )}
+            {(chatStatus === "submitted" || chatStatus === "streaming") && (
+              <p className="chat-typing" role="status">
+                <LoaderCircle size={15} className="spin" aria-hidden="true" />
+                {chatStatus === "submitted" ? "Connecting to the menu…" : "Twiggy is thinking…"}
+              </p>
+            )}
+            {chatError && (
+              <div className="inline-error" role="alert">
+                The assistant could not respond. Please retry.
+                <button
+                  className="text-button"
+                  disabled={chatStatus === "submitted" || chatStatus === "streaming"}
+                  onClick={() => void regenerate()}
+                >
+                  Retry
+                </button>
+                <button className="text-button" onClick={() => clearChatError()}>Dismiss</button>
+              </div>
+            )}
+          </div>
+
+          <form className="chat-composer" onSubmit={submitChat}>
+            <label className="sr-only" htmlFor="chat-message">Message Twiggy Genie</label>
+            <textarea
+              id="chat-message"
+              rows={1}
+              value={chatInput}
+              onChange={(event) => setChatInput(event.target.value)}
+              placeholder="Try “Find a Jain-friendly dinner…”"
+              maxLength={4000}
+              disabled={chatStatus === "submitted" || chatStatus === "streaming"}
+              onKeyDown={(event) => {
+                if (
+                  event.key === "Enter" &&
+                  !event.shiftKey &&
+                  !event.nativeEvent.isComposing
+                ) {
+                  event.preventDefault();
+                  event.currentTarget.form?.requestSubmit();
+                }
+              }}
+            />
+            <button
+              className="send-button"
+              type="submit"
+              aria-label="Send message"
+              disabled={!chatInput.trim() || chatStatus === "submitted" || chatStatus === "streaming"}
+            >
+              <Send size={17} aria-hidden="true" />
+            </button>
+          </form>
+          <p className="privacy-note">Your allergen restrictions are applied before recommendations.</p>
+        </section>
+
       <section className="panel discovery-panel" aria-labelledby="discovery-title">
         <div className="panel-heading">
           <div className="panel-icon"><Search size={18} aria-hidden="true" /></div>
           <div>
             <h2 id="discovery-title">Find your next favorite</h2>
-            <p>Browse open restaurants in {profile.city}; safe menus apply your saved restrictions.</p>
+            <p>Search restaurants, available dishes, and cuisines in {profile.city}.</p>
           </div>
         </div>
         <form
@@ -1314,19 +1583,37 @@ export function CommerceDashboard() {
           onSubmit={(event) => void searchRestaurants(event)}
         >
           <label className="form-field">
-            <span>Restaurant</span>
+            <span>Restaurant name</span>
             <input
               value={restaurantQuery}
-              onChange={(event) => setRestaurantQuery(event.target.value)}
+              onChange={(event) => {
+                setRestaurantQuery(event.target.value);
+                resetVisibleRestaurants();
+              }}
               maxLength={120}
               placeholder="Search restaurant name"
+            />
+          </label>
+          <label className="form-field">
+            <span>Dish name</span>
+            <input
+              value={dishQuery}
+              onChange={(event) => {
+                setDishQuery(event.target.value);
+                resetVisibleRestaurants();
+              }}
+              maxLength={120}
+              placeholder="Search available dishes"
             />
           </label>
           <label className="form-field">
             <span>Cuisine</span>
             <input
               value={cuisineQuery}
-              onChange={(event) => setCuisineQuery(event.target.value)}
+              onChange={(event) => {
+                setCuisineQuery(event.target.value);
+                resetVisibleRestaurants();
+              }}
               maxLength={80}
               placeholder="Any cuisine"
             />
@@ -1338,6 +1625,7 @@ export function CommerceDashboard() {
               onChange={(event) => {
                 setAdditionalDiet(event.target.value as AdditionalDietaryFilter);
                 setOpenMenus({});
+                resetVisibleRestaurants();
               }}
             >
               <option value="profile">Use my {profile.diet} profile</option>
@@ -1350,7 +1638,10 @@ export function CommerceDashboard() {
             <span>Minimum rating</span>
             <select
               value={minimumRating}
-              onChange={(event) => setMinimumRating(event.target.value)}
+              onChange={(event) => {
+                setMinimumRating(event.target.value);
+                resetVisibleRestaurants();
+              }}
             >
               <option value="">Any rating</option>
               <option value="3">3+ stars</option>
@@ -1362,14 +1653,66 @@ export function CommerceDashboard() {
             <span>Maximum ETA</span>
             <select
               value={maximumEta}
-              onChange={(event) => setMaximumEta(event.target.value)}
+              onChange={(event) => {
+                setMaximumEta(event.target.value);
+                resetVisibleRestaurants();
+              }}
             >
               <option value="">Any ETA</option>
-              <option value="30">30 minutes</option>
               <option value="45">45 minutes</option>
               <option value="60">60 minutes</option>
             </select>
           </label>
+          <fieldset className="catalog-filter-list">
+            <legend>Catalog filters</legend>
+            <label className="catalog-filter">
+              <input
+                type="checkbox"
+                checked={vegOnly}
+                onChange={(event) => {
+                  setVegOnly(event.target.checked);
+                  resetVisibleRestaurants();
+                }}
+              />
+              <span>Veg Only</span>
+            </label>
+            <label className="catalog-filter">
+              <input
+                type="checkbox"
+                checked={under300}
+                onChange={(event) => {
+                  setUnder300(event.target.checked);
+                  resetVisibleRestaurants();
+                }}
+              />
+              <span>Under ₹300</span>
+            </label>
+            <label className="catalog-filter">
+              <input
+                type="checkbox"
+                checked={under30Minutes}
+                onChange={(event) => {
+                  setUnder30Minutes(event.target.checked);
+                  resetVisibleRestaurants();
+                }}
+              />
+              <span>ETA under 30 min</span>
+            </label>
+            <label className="catalog-filter">
+              <input
+                type="checkbox"
+                checked={openNow}
+                onChange={(event) => {
+                  setOpenNow(event.target.checked);
+                  resetVisibleRestaurants();
+                }}
+              />
+              <span>Open Now</span>
+            </label>
+          </fieldset>
+          <p className="catalog-filter-help">
+            Under ₹300 means at least one currently available dish is priced below ₹300.
+          </p>
           <button
             className="button button-primary discovery-submit"
             type="submit"
@@ -1415,7 +1758,7 @@ export function CommerceDashboard() {
         {restaurantSearchLoading && (
           <p className="small-loading discovery-feedback" role="status">
             <LoaderCircle className="spin" size={16} aria-hidden="true" />
-            Searching menus and restaurants…
+            Searching matching restaurants…
           </p>
         )}
         {!restaurantSearchLoading && restaurantSearchAttempted &&
@@ -1428,7 +1771,7 @@ export function CommerceDashboard() {
           )}
         {allergenSafety === false && restaurantResults.length > 0 && (
           <div className="discovery-results">
-            {restaurantResults.map((restaurant) => (
+            {visibleCatalogResults(restaurantResults, visibleRestaurantCount).map((restaurant) => (
               <RestaurantCard
                 key={restaurant.id}
                 restaurant={restaurant}
@@ -1444,86 +1787,51 @@ export function CommerceDashboard() {
             ))}
           </div>
         )}
+        {restaurantResults.length > 0 && (
+          <CatalogPagination
+            visibleCount={visibleRestaurantCount}
+            total={restaurantTotal}
+            loading={restaurantSearchLoading}
+            onShowMore={() => void showMoreRestaurants()}
+            onShowLess={() => setVisibleRestaurantCount(RESTAURANT_PAGE_SIZE)}
+          />
+        )}
       </section>
 
-      <div className="dashboard-grid">
-        <section className="panel chat-panel" aria-labelledby="assistant-title">
-          <div className="panel-heading">
-            <div className="panel-icon"><MessageCircle size={18} aria-hidden="true" /></div>
-            <div>
-              <h2 id="assistant-title">Your food assistant</h2>
-              <p>Ask for real restaurants, menus or help with your cart.</p>
-            </div>
-          </div>
-
-          <div className="chat-thread" aria-live="polite" aria-label="Conversation">
-            {messages.length === 0 ? (
-              <div className="chat-empty">
-                <span className="assistant-avatar"><Sparkles size={17} aria-hidden="true" /></span>
-                <p>Tell me what you’re in the mood for, or ask to see what’s available nearby.</p>
-                <div className="suggestion-list">
-                  <button onClick={() => void sendMessage({ text: `Find restaurants in ${profile.city}` })}>
-                    Find restaurants
-                  </button>
-                  <button onClick={() => void sendMessage({ text: "Show me my cart" })}>
-                    View my cart
-                  </button>
-                </div>
-              </div>
-            ) : (
-              messages.map((message) => (
-                <ChatMessage
-                  key={message.id}
-                  message={message}
-                  profile={profile}
-                  cartAllergens={cart?.exclude_allergens ?? []}
-                  additionalDiet={additionalDiet}
-                  safetyClear={allergenSafety === false}
-                  onAdd={addToCart}
-                  onLoadMenu={loadMenu}
-                  openMenus={openMenus}
-                  menuLoading={menuLoading}
-                  menuErrors={menuErrors}
-                />
-              ))
-            )}
-            {(chatStatus === "submitted" || chatStatus === "streaming") && (
-              <p className="chat-typing" role="status">
-                <LoaderCircle size={15} className="spin" aria-hidden="true" />
-                {chatStatus === "submitted" ? "Connecting to the menu…" : "Twiggy is thinking…"}
-              </p>
-            )}
-            {chatError && (
-              <div className="inline-error" role="alert">
-                {chatError.message || "The assistant could not respond. Please retry."}
-                <button className="text-button" onClick={() => clearChatError()}>Dismiss</button>
-              </div>
-            )}
-          </div>
-
-          <form className="chat-composer" onSubmit={submitChat}>
-            <label className="sr-only" htmlFor="chat-message">Message Twiggy Genie</label>
-            <input
-              id="chat-message"
-              value={chatInput}
-              onChange={(event) => setChatInput(event.target.value)}
-              placeholder="Try “Find a Jain-friendly dinner…”"
-              maxLength={4000}
-              disabled={chatStatus === "submitted" || chatStatus === "streaming"}
-            />
+        <aside className="dashboard-sidebar">
+          <div className="sidebar-tabs" role="tablist" aria-label="Sidebar sections">
             <button
-              className="send-button"
-              type="submit"
-              aria-label="Send message"
-              disabled={!chatInput.trim() || chatStatus === "submitted" || chatStatus === "streaming"}
+              id="sidebar-cart-tab"
+              type="button"
+              role="tab"
+              aria-selected={activeSidebarTab === "cart"}
+              aria-controls="sidebar-cart-panel"
+              onClick={() => setActiveSidebarTab("cart")}
             >
-              <Send size={17} aria-hidden="true" />
+              Cart &amp; orders
             </button>
-          </form>
-          <p className="privacy-note">Your allergen restrictions are applied before recommendations.</p>
-        </section>
-
-        <aside className="side-stack">
+            <button
+              id="sidebar-profile-tab"
+              type="button"
+              role="tab"
+              aria-selected={activeSidebarTab === "profile"}
+              aria-controls="sidebar-profile-panel"
+              onClick={() => setActiveSidebarTab("profile")}
+            >
+              Profile
+            </button>
+          </div>
+          {activeSidebarTab === "profile" ? (
+            <div id="sidebar-profile-panel" role="tabpanel" aria-labelledby="sidebar-profile-tab">
+              <ProfileDetails profile={profile} />
+            </div>
+          ) : (
+          <div
+            id="sidebar-cart-panel"
+            className="side-stack"
+            role="tabpanel"
+            aria-labelledby="sidebar-cart-tab"
+          >
           <section className="panel cart-panel" aria-labelledby="cart-title">
             <div className="panel-heading panel-heading-between">
               <div className="panel-heading">
@@ -1574,6 +1882,14 @@ export function CommerceDashboard() {
                 </ul>
                 <div className="cart-total"><span>Subtotal</span><strong>{currency(cart.total)}</strong></div>
                 <div className="cart-total cart-fee"><span>Delivery fee</span><span>{currency(cart.delivery_fee)}</span></div>
+                <div className="cart-total grand-total"><strong>Total</strong><strong>{currency(cart.total + cart.delivery_fee)}</strong></div>
+                <p className="cart-budget">
+                  {profile.budget === null
+                    ? "Budget cap not provided"
+                    : `Budget cap ${currency(profile.budget)} · ${
+                        cart.total > profile.budget ? "Over budget" : "Within budget"
+                      }`}
+                </p>
                 {cart.max_total !== null && (
                   <p className="cart-limit">Saved cart limit: {currency(cart.max_total)}</p>
                 )}
@@ -1642,7 +1958,10 @@ export function CommerceDashboard() {
             needsHighValueAck={needsHighValueAck}
             busy={confirmBusy}
             safetyClear={allergenSafety === false}
+            budgetCap={profile.budget}
             onConfirm={confirmOrder}
+            dismissBusy={previewDismissBusy}
+            onDismissPreview={() => void dismissPreview()}
             onPreview={() => void createPreview()}
           />
 
@@ -1654,6 +1973,8 @@ export function CommerceDashboard() {
             onCancel={cancelOrder}
             onRefresh={() => void refreshOrders()}
           />
+          </div>
+          )}
         </aside>
       </div>
     </main>
@@ -1694,19 +2015,7 @@ function ChatMessage({
           if (part.type === "text") {
             return <p key={`${message.id}-text-${index}`}>{part.text}</p>;
           }
-          const tool = readToolPart(part);
-          if (!tool) return null;
-          const waiting = tool.state === "input-streaming" || tool.state === "input-available";
-          return (
-            <div className="tool-event" key={`${message.id}-tool-${index}`}>
-              {waiting ? (
-                <LoaderCircle size={14} className="spin" aria-hidden="true" />
-              ) : (
-                <Check size={14} aria-hidden="true" />
-              )}
-              <span>{waiting ? "Checking" : "Checked"} {tool.toolName}</span>
-            </div>
-          );
+          return null;
         })}
         {safetyClear && isAssistant && message.parts.some((part) => {
           const tool = readToolPart(part);
@@ -1838,7 +2147,7 @@ function RestaurantCard({
       )}
       <button className="menu-toggle" onClick={() => void onLoadMenu(restaurant.id)} disabled={menuLoading}>
         {menuLoading ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Utensils size={14} aria-hidden="true" />}
-        {menuLoading ? "Loading menu…" : menu ? "Refresh menu" : "Browse safe menu"}
+        {menuLoading ? "Loading menu…" : menu ? "Refresh menu" : "View menu"}
       </button>
       {menuError && <p className="inline-error" role="alert">{menuError}</p>}
       {menu && (
@@ -1903,7 +2212,10 @@ function OrderPreviewCard({
   needsHighValueAck,
   busy,
   safetyClear,
+  budgetCap,
   onConfirm,
+  dismissBusy,
+  onDismissPreview,
   onPreview,
 }: {
   preview: Preview | null;
@@ -1914,7 +2226,10 @@ function OrderPreviewCard({
   needsHighValueAck: boolean;
   busy: boolean;
   safetyClear: boolean;
+  budgetCap: number | null;
   onConfirm: (action: "confirm" | "acknowledge_high_value") => Promise<void>;
+  dismissBusy: boolean;
+  onDismissPreview: () => void;
   onPreview: () => void;
 }) {
   return (
@@ -1961,25 +2276,44 @@ function OrderPreviewCard({
           <div className="preview-total-line"><span>Delivery fee</span><span>{currency(preview.delivery_fee)}</span></div>
           <div className="preview-total-line grand-total"><strong>Total</strong><strong>{currency(preview.total_amount)}</strong></div>
           <p className="eta-note"><Clock3 size={14} aria-hidden="true" /> Estimated delivery: {preview.delivery_eta_minutes} min</p>
-          {preview.over_budget && <p className="warning-note">This order is above your saved budget of preference. Review the total before continuing.</p>}
+          <p className={preview.over_budget ? "warning-note" : "preview-check"}>
+            {budgetCap === null
+              ? "Budget cap not provided."
+              : `Budget check: subtotal ${currency(preview.subtotal)} against cap ${currency(budgetCap)} — ${
+                  preview.over_budget ? "over budget" : "within budget"
+                }.`}
+          </p>
+          <p className="preview-check">Diet and allergen checks passed for this preview.</p>
+          <p className="preview-reference-note">
+            The confirmation reference is protected in your session and is not displayed here.
+          </p>
           {preview.high_value && (
             <p className="warning-note">
               High-value order: {currency(preview.total_amount)}. A separate acknowledgement is required after you confirm this order.
             </p>
           )}
           {error && <p className="inline-error" role="alert">{error}</p>}
-          <button
-            className="button button-primary preview-button"
-            disabled={busy || !safetyClear}
-            onClick={() => void onConfirm(needsHighValueAck ? "acknowledge_high_value" : "confirm")}
-          >
-            {busy ? <LoaderCircle size={16} className="spin" aria-hidden="true" /> : null}
-            {busy
-              ? "Processing…"
-              : needsHighValueAck
-                ? `I acknowledge ${currency(preview.total_amount)}`
-                : "Confirm order"}
-          </button>
+          <div className="preview-actions">
+            <button
+              className="button button-primary preview-button"
+              disabled={busy || dismissBusy || !safetyClear}
+              onClick={() => void onConfirm(needsHighValueAck ? "acknowledge_high_value" : "confirm")}
+            >
+              {busy ? <LoaderCircle size={16} className="spin" aria-hidden="true" /> : null}
+              {busy
+                ? "Processing…"
+                : needsHighValueAck
+                  ? `I acknowledge ${currency(preview.total_amount)}`
+                  : "Confirm order"}
+            </button>
+            <button
+              className="button button-secondary preview-button"
+              disabled={busy || dismissBusy}
+              onClick={onDismissPreview}
+            >
+              {dismissBusy ? "Dismissing preview…" : "Cancel preview"}
+            </button>
+          </div>
           {needsHighValueAck && (
             <p className="privacy-note">This is a separate acknowledgement; your order has not been placed yet.</p>
           )}
@@ -2010,7 +2344,7 @@ function TrackingPanel({
         <div className="panel-icon"><Clock3 size={18} aria-hidden="true" /></div>
         <div>
           <h2 id="tracking-title">Order tracking</h2>
-          <p>Live status from your order history.</p>
+          <p>Latest status from your order history.</p>
         </div>
         <button
           className="text-button tracking-refresh"
@@ -2042,7 +2376,9 @@ function TrackingPanel({
               <div className="order-card-heading">
                 <div>
                   <h3>{order.restaurant_name}</h3>
+                  <span>Order ID: {order.id}</span>
                   <span>{currency(order.total_amount)} · {order.delivery_eta_minutes} min estimate</span>
+                  <span>Placed {formatTimestamp(order.created_at)}</span>
                 </div>
                 <span className={`order-status ${order.status === "CANCELLED" ? "status-cancelled" : ""}`}>
                   {order.status.replaceAll("_", " ")}

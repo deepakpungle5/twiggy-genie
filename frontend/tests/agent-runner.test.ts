@@ -552,26 +552,65 @@ describe("injectable agent runner", () => {
     }
   });
 
-  it("requires the exact separate acknowledgement before high-value placement", async () => {
+  it.each(["yes", "confirm", "go ahead"])(
+    "requires the exact separate acknowledgement before high-value placement after %s",
+    async (text) => {
+      const store = new InMemoryConfirmationStore();
+      await store.set({ ...preview, highValue: true, stage: "high_value_ack" });
+      const confirm = vi.fn();
+      const turn = await runAgentTurn({
+        accessToken: "test-session",
+        messages: [{ role: "user", content: text }],
+        confirmationStore: store,
+        model: createModel("This model must not run."),
+        orderActions: {
+          preview: vi.fn(),
+          confirm,
+        },
+      });
+
+      expect(turn).toEqual({
+        kind: "confirmation-required",
+        decision: { kind: "high_value_ack_required" },
+      });
+      expect(confirm).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not let the acknowledgement phrase skip initial high-value confirmation", async () => {
     const store = new InMemoryConfirmationStore();
-    await store.set({ ...preview, highValue: true, stage: "high_value_ack" });
+    const highValuePreview = {
+      ...preview,
+      highValue: true,
+      stage: "confirm" as const,
+    };
+    await store.set(highValuePreview);
     const confirm = vi.fn();
+    const client = createFakeClient();
+    const events: string[] = [];
     const turn = await runAgentTurn({
       accessToken: "test-session",
-      messages: [{ role: "user", content: "confirm" }],
+      messages: [
+        { role: "user", content: "I acknowledge the high-value order" },
+      ],
       confirmationStore: store,
-      model: createModel("This model must not run."),
+      model: createModel("I can explain the checkout flow."),
+      createClient: async () => client as unknown as MCPClient,
+      onEvent: (event) => events.push(event.type),
       orderActions: {
         preview: vi.fn(),
         confirm,
       },
     });
 
-    expect(turn).toEqual({
-      kind: "confirmation-required",
-      decision: { kind: "high_value_ack_required" },
-    });
+    expect(turn.kind).toBe("stream");
     expect(confirm).not.toHaveBeenCalled();
+    expect(await store.get()).toEqual(highValuePreview);
+    expect(events).not.toContain("order-placed");
+    if (turn.kind === "stream") {
+      for await (const part of turn.stream) void part;
+      await turn.close();
+    }
   });
 
   it("accepts only the exact high-value acknowledgement phrase", async () => {

@@ -2,7 +2,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
 import { POST as confirmOrder } from "@/app/api/orders/confirm/route";
-import { POST as previewOrder } from "@/app/api/orders/preview/route";
+import {
+  DELETE as dismissPreview,
+  POST as previewOrder,
+} from "@/app/api/orders/preview/route";
 import {
   PENDING_ORDER_COOKIE,
   readPendingOrderConfirmation,
@@ -75,6 +78,26 @@ describe("server-held order confirmation", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
+  });
+
+  it("dismisses only the pending preview cookie without placing or cancelling an order", async () => {
+    configure();
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await dismissPreview(
+      request("/api/orders/preview", {
+        method: "DELETE",
+        origin: "http://localhost:3000",
+        session: accessToken,
+        pending: "opaque-pending-cookie",
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ dismissed: true });
+    expect(response.cookies.get(PENDING_ORDER_COOKIE)?.maxAge).toBe(0);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("keeps the backend confirmation ID out of the preview response and confirms from an encrypted cookie", async () => {

@@ -213,7 +213,7 @@ The interactive, generated reference is available at `/docs` and `/openapi.json`
 | `POST` | `/api/auth/allergen-safety` | Monotonically add unsupported chat-stated allergens and invalidate pending previews. |
 | `DELETE` | `/api/auth/allergen-safety` | Clear only the authenticated user's unsupported-allergen block and invalidate pending previews. |
 | `POST` | `/api/eval/token` | Create a fresh evaluation profile and 24-hour token (`access_token` and `token`). |
-| `GET` | `/api/restaurants` | Authenticated, paginated restaurant search. Optional `city`, `cuisine`, `vegetarian`, `minimum_rating`, `max_delivery_fee`, `max_delivery_eta`, `search`, and `is_open` filters; city matches are case-insensitive and exact. Only restaurants with available dishes compatible with the user's saved diet, profile allergens, and cart exclusions are returned. |
+| `GET` | `/api/restaurants` | Authenticated, paginated restaurant search. Optional `city`, `cuisine`, `vegetarian`, `minimum_rating`, `max_delivery_fee`, `max_delivery_eta`, `search`, `dish_search`, `max_dish_price_exclusive`, and `is_open` filters; city matches are case-insensitive and exact. Dish-name and exclusive-price filters consider available dishes compatible with the user's saved diet, profile allergens, and cart exclusions before `total` and pagination are applied. |
 | `GET` | `/api/restaurants/{restaurant_id}` | Restaurant details and estimated delivery time. |
 | `GET` | `/api/restaurants/{restaurant_id}/menu` | Authenticated, paginated menu, filtered by the user's saved diet, profile allergens, and cart exclusions, and optionally by `category`, `vegetarian`, `min_price`, `max_price`, `search`, and `available`. |
 | `GET` | `/api/dishes/{dish_id}` | Dish details. |

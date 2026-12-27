@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   ALLOWED_AGENT_TOOLS,
+  AGENT_SYSTEM_PROMPT,
   createAuthenticatedMcpClient,
   createAgentTools,
   createMcpClientConfig,
@@ -137,11 +138,32 @@ describe("framework-independent Twiggy agent rules", () => {
     });
   });
 
-  it("never includes order execution, preview, or cancellation in the model tool allowlist", () => {
-    expect(ALLOWED_AGENT_TOOLS).not.toContain("place_order");
-    expect(ALLOWED_AGENT_TOOLS).not.toContain("preview_order");
-    expect(ALLOWED_AGENT_TOOLS).not.toContain("cancel_order");
-    expect(ALLOWED_AGENT_TOOLS).not.toContain("acknowledge_high_value_order");
+  it("keeps order execution, preview, acknowledgement, and cancellation out of the model tool allowlist", () => {
+    expect(ALLOWED_AGENT_TOOLS).toEqual([
+      "search_restaurants",
+      "get_menu",
+      "add_to_cart",
+      "view_cart",
+      "track_order",
+    ]);
+  });
+
+  it("explains the application-controlled high-value acknowledgement flow", () => {
+    expect(AGENT_SYSTEM_PROMPT).toContain("strictly above ₹2,000");
+    expect(AGENT_SYSTEM_PROMPT).toContain("order preview");
+    expect(AGENT_SYSTEM_PROMPT).toContain("explicit initial confirmation");
+    expect(AGENT_SYSTEM_PROMPT).toContain(
+      "I acknowledge the high-value order",
+    );
+    expect(AGENT_SYSTEM_PROMPT).toContain(
+      "The application, not you, records that acknowledgement and handles placement.",
+    );
+    expect(AGENT_SYSTEM_PROMPT).toContain(
+      "Never claim that it does not exist",
+    );
+    expect(AGENT_SYSTEM_PROMPT).toContain(
+      "never claim acknowledgement or placement succeeded unless the application confirms it",
+    );
   });
 
   it("rejects unsafe MCP URLs before opening a remote connection", async () => {

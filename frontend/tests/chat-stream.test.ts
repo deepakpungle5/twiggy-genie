@@ -39,25 +39,29 @@ function textModel(
   text: string,
   provider = "mock-provider",
   modelId = "mock-model",
+  onRequest?: (request: unknown) => void,
 ) {
   return new MockLanguageModelV4({
     provider,
     modelId,
-    doStream: async () => ({
-      stream: simulateReadableStream({
-        chunks: [
-          { type: "stream-start", warnings: [] },
-          { type: "text-start", id: "text-1" },
-          { type: "text-delta", id: "text-1", delta: text },
-          { type: "text-end", id: "text-1" },
-          {
-            type: "finish",
-            finishReason: { unified: "stop", raw: undefined },
-            usage: modelUsage,
-          },
-        ],
-      }),
-    }),
+    doStream: async (request) => {
+      onRequest?.(request);
+      return {
+        stream: simulateReadableStream({
+          chunks: [
+            { type: "stream-start", warnings: [] },
+            { type: "text-start", id: "text-1" },
+            { type: "text-delta", id: "text-1", delta: text },
+            { type: "text-end", id: "text-1" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: undefined },
+              usage: modelUsage,
+            },
+          ],
+        }),
+      };
+    },
   });
 }
 
@@ -181,6 +185,35 @@ describe("chat streaming startup and failures", () => {
     );
     expect(stream).toContain(answer);
     expect(stream).toContain('"type":"finish"');
+  });
+
+  it("answers general high-value acknowledgement questions through the instructed model path", async () => {
+    const answer =
+      "For totals above ₹2,000, the app provides a preview, asks for your initial confirmation, then requests the separate exact acknowledgement before it handles placement.";
+    let modelRequest: unknown;
+    chatMocks.createLanguageModel.mockReturnValue(
+      textModel(answer, "mock-provider", "mock-model", (request) => {
+        modelRequest = request;
+      }),
+    );
+
+    const response = await chat(
+      request("Does Twiggy Genie have a separate high-value acknowledgement?"),
+    );
+    const stream = await response.text();
+
+    expect(response.status).toBe(200);
+    expect(stream).toContain(answer);
+    expect(chatMocks.createLanguageModel).toHaveBeenCalledOnce();
+    expect(JSON.stringify(modelRequest) ?? "").toContain(
+      "Never claim that it does not exist",
+    );
+    const fetchCalls = vi.mocked(fetch).mock.calls;
+    expect(
+      fetchCalls.some(([url]) =>
+        /\/api\/orders(?:\/|$)/.test(new URL(String(url)).pathname),
+      ),
+    ).toBe(false);
   });
 
   it("returns a safe non-success response when MCP setup fails", async () => {

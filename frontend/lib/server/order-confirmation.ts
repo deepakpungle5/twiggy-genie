@@ -230,6 +230,23 @@ export function clearPendingOrderCookie(response: NextResponse) {
   });
 }
 
+export function dismissPendingOrderPreview(request: NextRequest) {
+  const originFailure = csrfError(request);
+  if (originFailure) {
+    return originFailure;
+  }
+  if (!request.cookies.get(SESSION_COOKIE)?.value) {
+    return NextResponse.json(
+      { detail: "Please sign in to continue." },
+      { status: 401 },
+    );
+  }
+
+  const response = NextResponse.json({ dismissed: true });
+  clearPendingOrderCookie(response);
+  return response;
+}
+
 function publicPreview(payload: Record<string, unknown>) {
   return {
     expires_at: payload.expires_at,
