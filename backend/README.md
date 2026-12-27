@@ -2,6 +2,17 @@
 
 FastAPI backend with PostgreSQL persistence, SQLAlchemy 2.x models, and signed bearer tokens.
 
+## Hosted endpoints
+
+- Backend REST origin (Render): https://twiggy-genie-api1.onrender.com
+- Authenticated Streamable HTTP MCP: https://twiggy-genie-api1.onrender.com/mcp
+- Frontend origin (Vercel): https://twiggy-genie-blush-ten.vercel.app/
+- PostgreSQL provider: Neon
+
+These are the supplied deployment URLs and provider details. They are
+documented here without independently probing endpoint availability or
+runtime behavior.
+
 ## Requirements
 
 - Python 3.14
@@ -42,6 +53,17 @@ Generate and store secret values with an approved local/host secret manager.
 URL-encode reserved characters in PostgreSQL usernames or passwords (for
 example, `@` as `%40`) before placing them in `DATABASE_URL`. Keep `.env`
 private; it is excluded by `.gitignore`.
+
+For the hosted backend, set `DATABASE_URL` in the Render service's secret
+environment from the Neon project's connection details. Use the
+`postgresql+psycopg` SQLAlchemy driver expected by this application and
+Neon's TLS-enabled connection configuration. Never paste the credential
+value into documentation, source control, or logs. Configure the Render
+service's `CORS_ORIGINS` for the exact Vercel frontend origin, and set
+`MCP_ALLOWED_HOSTS` to `["twiggy-genie-api1.onrender.com"]` and
+`MCP_ALLOWED_ORIGINS` to `["https://twiggy-genie-blush-ten.vercel.app"]`.
+The hosted MCP URL is the backend origin with `/mcp` appended; remote clients
+must still authenticate with a valid bearer token.
 
 ## Database setup
 
@@ -98,9 +120,10 @@ present by external ID are left unchanged. If an existing schema lacks required
 columns, the import aborts and requires an approved schema migration instead.
 Because additive `create_all()` runs before the schema check, it may create
 missing empty tables before detecting missing columns in pre-existing tables.
-This command was added for preparation only and has not been run against any
-cloud database. Use it once against the intended cloud database after reviewing
-the target URL and taking an appropriate backup.
+The command's execution against the currently hosted database has not been
+independently verified by this documentation update. Use it only after
+reviewing the target and taking an appropriate backup; do not infer database
+contents or schema status from the hosted URL alone.
 
 ## Deployment smoke test
 
@@ -244,6 +267,10 @@ The backend also exposes the official Python MCP SDK's **Streamable HTTP** trans
 http://127.0.0.1:8000/mcp
 ```
 
+The supplied hosted endpoint is
+`https://twiggy-genie-api1.onrender.com/mcp` (Render). The hosted URL is
+documented but was not probed in this documentation update.
+
 It runs as part of the FastAPI application; start it using the same Uvicorn command above. Each MCP HTTP request, including initialization and tool discovery, must include `Authorization: Bearer <access_token>`. Tokens are verified with the existing JWT verifier, and the persisted user UUID comes only from the verified token subject. MCP is stateless across HTTP requests; no user identity or cart is stored in an MCP session. The allowed Host and Origin values are controlled by `MCP_ALLOWED_HOSTS` and `MCP_ALLOWED_ORIGINS`; configure these for your deployment rather than disabling transport security.
 
 The nine typed-output tools read and mutate the existing PostgreSQL commerce records:
@@ -259,6 +286,12 @@ The nine typed-output tools read and mutate the existing PostgreSQL commerce rec
 | `place_order` | Place an order only with an unused, unexpired confirmation for the unchanged cart. High-value orders require prior persisted acknowledgement; consume confirmation atomically with order creation. |
 | `track_order` | Return owned order details and age-derived status. |
 | `cancel_order` | Cancel an owned order only while its derived status is `PLACED` or `ACCEPTED`. |
+
+The MCP server exposes all nine tools to authenticated MCP clients. The
+frontend model allowlist exposes only five to the model:
+`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, and
+`track_order`. Preview, high-value acknowledgement, placement, and
+cancellation remain application-controlled in the normal Genie flow.
 
 Tool arguments are validated by the SDK/Pydantic schemas. Restaurant, dish, order, and confirmation data come from PostgreSQL; tool calls never accept a user ID or price. Restaurant and dish descriptions are not included in REST/MCP response models; their stored source text is never treated as instructions. `MCP_ALLOWED_HOSTS`/`MCP_ALLOWED_ORIGINS` are JSON arrays read at startup; add the deployed hostname and origin in environment configuration while retaining the SDK's transport protections.
 

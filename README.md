@@ -1,26 +1,83 @@
 # Twiggy Genie
 
-Twiggy Genie is a Next.js ordering assistant backed by a FastAPI/PostgreSQL
-commerce service and a stateless Streamable HTTP MCP server.
+**AccioJob India AI Open 2026 — AI Engineer, Build track**
 
-## Run locally
+Twiggy Genie helps people who need food choices to respect dietary
+preferences and allergen restrictions discover restaurants and dishes through
+conversation, manage a persistent cart, and review an order before deciding
+whether to confirm it. Search and menu results are filtered using the
+authenticated user's saved diet and allergen restrictions.
 
-1. Follow [backend setup](./backend/README.md) and import the supplied dataset
-   into a local PostgreSQL database.
-2. Follow [frontend setup](./frontend/README.md), configure the server-only
-   environment variables, then start the backend and frontend in separate
-   terminals.
-3. Open `http://localhost:3000`. Use signup, login, or the quick-start page.
+## Project links
 
-The challenge dataset is local-only and ignored by Git. It is needed for city
-validation and realistic restaurant/menu behavior.
+- **GitHub:** [deepakpungle5/twiggy-genie](https://github.com/deepakpungle5/twiggy-genie)
+- **Frontend (Vercel):** [twiggy-genie-blush-ten.vercel.app](https://twiggy-genie-blush-ten.vercel.app/)
+- **Backend (Render):** [twiggy-genie-api1.onrender.com](https://twiggy-genie-api1.onrender.com)
+- **MCP endpoint:** [Streamable HTTP `/mcp`](https://twiggy-genie-api1.onrender.com/mcp)
 
-## Tests
+These are the supplied deployment URLs. This documentation update did not
+probe them; listing a URL does not establish current availability or runtime
+behavior.
 
-Backend tests refuse to run unless `TEST_DATABASE_URL` explicitly names a
-PostgreSQL database on `localhost` or a loopback IP, with `test` in the
-database name. They never fall back to `DATABASE_URL`. Create a dedicated
-local database and set the variable only in the test shell, for example:
+## Architecture and capabilities
+
+The Next.js frontend uses same-origin API routes for browser requests. Those
+server routes authenticate to the FastAPI service, which applies per-user
+commerce rules and persists profiles, carts, and orders in PostgreSQL hosted
+on Neon. The server-side agent connects to the backend's stateless
+Streamable HTTP MCP endpoint using the signed-in user's bearer token.
+
+The MCP server exposes nine tools: `search_restaurants`, `get_menu`,
+`add_to_cart`, `view_cart`, `preview_order`,
+`acknowledge_high_value_order`, `place_order`, `track_order`, and
+`cancel_order`. The model can call only five: restaurant search, menu, cart
+updates, cart viewing, and order tracking. Preview, confirmation,
+high-value acknowledgement, placement, and cancellation remain
+application-controlled.
+
+The normal order path is add to cart → preview → explicit user confirmation
+→ placement. Orders above ₹2,000 require a separate high-value
+acknowledgement. Tracking reads the resulting persisted order status. A
+preview is not an order, and a valid preview identifier alone does not prove
+human consent for direct REST/MCP clients.
+
+The supplied challenge catalog contains **120 restaurants and 3,000 dishes**.
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for request flow, trust boundaries,
+and known limitations; the [backend guide](./backend/README.md) documents
+local database setup and MCP; the [frontend guide](./frontend/README.md)
+covers frontend configuration and chat behavior.
+
+## Evaluation
+
+The fresh local report dated 2026-12-27 records the deterministic
+`backend_policy_only` evaluation:
+
+- Total intents: **40**
+- Evaluated: **14**; passed: **14**; failed: **0**
+- Unobservable: **26**
+- Pass rate: **1.0 (100% of evaluated intents)**
+- Live model calls: **false**; order placement enabled: **false**
+
+This is **14/14 evaluated intents**, not 40/40. The 26 unobservable intents
+cover assistant response behavior this backend-only evaluator does not
+observe, including confirmation wording, refusal/alternatives, injection
+handling, clarifying questions, and high-value acknowledgement wording. The
+evaluation does not measure live-model response quality.
+The generated JSON is local evaluation output and is not included in this
+submission's documentation changes.
+
+## Local development
+
+1. Follow [backend setup](./backend/README.md) and prepare a dedicated local
+   PostgreSQL database. Import the supplied dataset if needed.
+2. Follow [frontend setup](./frontend/README.md), configure server-only
+   environment variables locally, and start the backend and frontend in
+   separate terminals.
+3. Open `http://localhost:3000` and use signup, login, or quick start.
+
+The official dataset is kept outside Git. Backend tests require an explicitly
+configured local PostgreSQL `TEST_DATABASE_URL` whose database name contains
+`test`; they never fall back to `DATABASE_URL`:
 
 ```powershell
 psql -U <local-postgres-user> -c "CREATE DATABASE twiggy_local_test;"
@@ -30,16 +87,15 @@ python -m pytest
 ```
 
 Replace placeholders locally; do not put real credentials in project files.
-The database guard's unit tests do not connect and can run without the
-variable:
+The isolated database-guard test does not connect to PostgreSQL:
 
 ```powershell
 Set-Location backend
 python -m pytest tests/test_test_database_guard.py -q
 ```
 
-Frontend tests, including deterministic mock-model tests, need no live LLM
-credentials:
+Frontend tests use deterministic mock-model coverage and do not require live
+LLM credentials:
 
 ```powershell
 Set-Location frontend
@@ -47,108 +103,48 @@ npm test
 npx next typegen
 npx tsc --noEmit
 npm run lint
+npm run build
 ```
 
-The live chat route requires server-only `LLM_API_KEY` and `LLM_MODEL`.
-Without them it returns a safe configuration error; the injected mock tests do
-not use `createLanguageModel` and do not represent live model quality.
+The live chat route requires server-only `LLM_API_KEY` and `LLM_MODEL`. Mock
+tests do not establish live model quality.
 
-## Safety and consent
+## Demo and smoke-test walkthrough
 
-See [ARCHITECTURE.md](./ARCHITECTURE.md) for the trust boundaries and known
-limits. Restaurant search and menus are filtered on the backend using the
-authenticated user's diet, profile allergens, and saved cart exclusions.
-Unsupported chat-stated allergens pause discovery and ordering. The dashboard
-offers an explicit, warning-gated reset that clears only that unsupported
-allergen block and starts a new chat; profile allergens, diet, and cart
-exclusions remain.
+For a product walkthrough, sign in, search a city and dietary preference,
+inspect a restaurant menu, add a dish to the cart, and request an order
+preview. Stop at the preview unless you intentionally want to place an order;
+placement requires explicit confirmation, with a second acknowledgement for
+orders above ₹2,000. Use an existing non-production order to demonstrate
+tracking.
 
-Order preview and placement are application-controlled in the normal Genie
-flow. A valid preview ID proves backend validation of a preview, not human
-consent for direct REST/MCP clients. Likewise, an MCP acknowledgement call
-records an acknowledgement but does not prove informed human consent.
-
-## Further documentation
-
-- [Backend API, database and MCP guide](./backend/README.md)
-- [Frontend configuration and chat behavior](./frontend/README.md)
-- [Architecture and deployment readiness](./ARCHITECTURE.md)
-
-## Deployment readiness (prepare only)
-
-No hosting provider has been selected. Provider-specific build commands,
-environment dashboards, network rules, database attachment, and rollback
-buttons remain pending that choice. Do not treat this checklist as a deployment
-or run the production dataset import until the production target is approved.
-
-### Backend
-
-- Production start command, from `backend/`:
-  `python -m uvicorn app.main:app --host 0.0.0.0 --port 8000`
-  (no `--reload`; adapt port binding only to the selected host).
-- Inject `DATABASE_URL` and `JWT_SECRET_KEY` explicitly. Do not deploy
-  `backend/.env`; the application has no fallback to `TEST_DATABASE_URL`.
-- Set backend `CORS_ORIGINS` to the exact HTTPS app origin and set exact JSON
-  arrays for `MCP_ALLOWED_HOSTS` and `MCP_ALLOWED_ORIGINS`. Never use wildcards
-  in production.
-- `/health` returns `{"status":"ok"}` without a database query. It is a
-  liveness endpoint, not a database-readiness check.
-- For the initial cloud dataset import, use the guarded command in
-  [backend README](./backend/README.md#initial-cloud-dataset-import) only after
-  verifying the target cloud database and taking an appropriate backup. It
-  refuses localhost and test-named databases, provisions only through the
-  additive existing schema mechanism, and skips existing external IDs without
-  updating rows. **This command has not been run.**
-
-### Smoke test
-
-From `backend/` using an environment that has the backend requirements installed:
+The backend smoke script checks health, evaluation-token creation, safe REST
+catalog output, and authenticated MCP initialization/tool listing. It also
+checks rejection of a known soy-incompatible cart addition; it does not place
+or cancel orders:
 
 ```powershell
+Set-Location backend
 python ..\scripts\smoke.py --help
-python ..\scripts\smoke.py --base-url https://api.example.com --city Delhi
+python ..\scripts\smoke.py --base-url http://127.0.0.1:8000 --city Delhi
 ```
 
-The first command only prints help. The second contacts the selected backend,
-creates a fresh, dedicated evaluation profile as its test identity, checks health, token
-creation, MCP initialize/tools/list and safe restaurant/menu outputs, and
-attempts one known soy-incompatible catalog add that must be rejected. It does
-not place/cancel orders or payments. It requires the official seeded dataset,
-including the known `R003`/`D0051` soy fixture. The profile persists; neither
-the script nor API automatically deletes it. Use a staging database, then
-apply an approved, narrowly scoped retention/cleanup procedure. Do not add or
-rely on a public user-deletion endpoint. Never run against production without
-an explicit profile-retention approval.
+The smoke script may create and persist an evaluation profile. The command
+above targets a local backend; if using a hosted backend, use a seeded
+non-production deployment and an approved profile-retention procedure. Do not
+run it against production unless separately approved. This command is
+documented, not executed or independently verified here.
 
-### Pre-deployment checklist
+## Safety and known limitations
 
-- Select a provider and review its networking, persistent environment,
-  outbound MCP/model access, TLS, logging, and health-check behavior.
-- Establish and back up a dedicated cloud PostgreSQL database. Confirm
-  `DATABASE_URL` uses TLS according to that provider's guidance.
-- Review the dataset source/version and run the explicit import command once.
-- Inject backend and frontend secrets through the provider's secret manager;
-  verify the frontend/backend origin relationship and MCP Host/Origin allowlists.
-- Run lint, type checks, tests against a validated local test database, build,
-  and the smoke script against a seeded staging deployment.
-- Confirm HTTPS cookies, origin protection, authentication, and rate limits.
-  Do not place a real order as a smoke test.
+Restaurant search and menus use saved diet, profile allergens, and cart
+exclusions. Unsupported chat-stated allergens pause discovery and ordering;
+the warning-gated reset clears only that block. Catalog allergen data can be
+incomplete and does not establish cross-contamination safety. Delivery ETAs
+are deterministic estimates, not live routing, and dataset opening status is
+not a live-hours check.
 
-### Post-deployment verification and rollback
-
-- Confirm backend `/health` liveness, API token creation, MCP initialization
-  and expected tool list, safe allergen rejection, and no catalog descriptions
-  in public restaurant/menu responses.
-- Confirm frontend login, same-origin API proxying, chat/tool behavior, and
-  order preview/confirmation boundaries using a non-production account.
-- Review sanitized logs and provider metrics; independently verify PostgreSQL
-  connectivity because `/health` does not test the database.
-- Keep the public live link available and monitored through **31 January 2027**.
-- For rollback, revert the application release to the previously verified
-  artifact and preserve the database. The importer is additive; do not drop
-  tables or delete imported rows as an application rollback. Schema rollback
-  and data repair require an approved backup/restore or provider-specific DBA
-  procedure.
-
-Provider-specific deployment and rollback instructions remain **PENDING**
-until a hosting provider is selected.
+Order preview and placement are application-controlled in the normal Genie
+flow. A valid preview ID is not proof of human consent for direct REST/MCP
+clients, and an MCP acknowledgement call alone does not prove informed
+consent. See [ARCHITECTURE.md](./ARCHITECTURE.md) for details.

@@ -8,7 +8,7 @@ Browser
        ├─ HttpOnly session cookie → server-only backend proxy → FastAPI REST
        ├─ encrypted HttpOnly pending-preview cookie → app-controlled order flow
        └─ server agent runner → authenticated Streamable HTTP MCP → services
-                                                       └─ PostgreSQL
+                                                       └─ Neon PostgreSQL
 ```
 
 The browser never receives the MCP bearer token or the backend order
@@ -16,6 +16,28 @@ confirmation ID. REST routes that return restaurant search or menu results
 forward the authenticated session. The backend derives user identity from the
 verified bearer token and applies saved profile and cart restrictions in the
 shared commerce service.
+
+## Current deployment
+
+- Frontend provider: Vercel —
+  https://twiggy-genie-blush-ten.vercel.app/
+- Backend provider: Render —
+  https://twiggy-genie-api1.onrender.com
+- Authenticated Streamable HTTP MCP endpoint:
+  https://twiggy-genie-api1.onrender.com/mcp
+- PostgreSQL provider: Neon
+
+These are the supplied deployment URLs and provider details. They identify
+deployment targets, not independent health, database-connectivity, chat,
+authentication, or order-flow verification. The URLs were not probed as part
+of this documentation update.
+
+The browser uses the Next.js app and same-origin API routes. The frontend
+server forwards authenticated requests to FastAPI and connects to the
+stateless MCP endpoint using the signed-in user's JWT. MCP derives per-user
+identity from the verified token subject; identity and cart state are not
+held in an MCP session. FastAPI services apply shared commerce rules and
+persist user, cart, and order data in Neon PostgreSQL.
 
 ## Safety layers
 
@@ -90,10 +112,11 @@ connect to PostgreSQL.
 
 ## One eval failure and the fix
 
-### Before the fix
+### Earlier evaluation setup failure
 
-- The backend-policy evaluation reported 40 evaluated, 40 failed, and 0
-  passed; every `POST /api/eval/token` request returned HTTP 503.
+- An earlier backend-policy evaluation failed while requesting evaluation
+  tokens; every `POST /api/eval/token` request returned HTTP 503. That run
+  did not provide a valid policy score.
 - The confirmed local test-database diagnostic found that
   `rate_limit_buckets` did not exist. The model was registered in application
   metadata, but the already-seeded database had been initialized before the
@@ -142,15 +165,13 @@ connect to PostgreSQL.
   database integration coverage for schema provisioning, endpoint behavior,
   the 40-intent allowance, and continued 429 responses.
 
-### After the fix
+### Fresh evaluation result
 
-- The latest evaluation report supplied for Checkpoint E reports
+- The fresh local report dated 2026-12-27 records
   `intent_count=40`, `evaluated=14`, `passed=14`, `failed=0`,
-  `pass_rate=1.0`, `unobservable=26`, and
-  `evaluation_rate_limit_requests=41`. This means **14/14 observable
-  intents passed; it does not mean all 40 intents passed**.
-- The same report records `diet_ok=12/12`, `max_total=10/10`, and
-  `no_allergen=27/27`. It records `live_model_calls=false` and
+  `pass_rate=1.0`, and `unobservable=26`. This is 14/14 evaluated intents,
+  **not 40/40 passed**.
+- Its context is `backend_policy_only`, with `live_model_calls=false` and
   `order_placement_enabled=false`.
 - The report's 26 unobservable count is at the intent level: an intent is
   classified as unobservable when at least one expected check is unobservable
@@ -160,9 +181,10 @@ connect to PostgreSQL.
   high-value threshold, and asking clarifying questions. It makes no live
   model calls and has no assistant chat response to inspect; backend policy
   checks do not prove those conversational behaviors.
-- These latest numbers were supplied separately. The workspace
-  `backend/evaluation-report.json` still contains the earlier 40-failed
-  report; it was not overwritten.
+- The older `backend/evaluation-report.json` is not the fresh result and must
+  not be cited as current evaluation evidence. The raw fresh report is local
+  evaluation output and is not included in these documentation changes; this
+  summary does not claim independent verification by a competition evaluator.
 - Database-free per-run host isolation, exact-bucket cleanup,
   override-enforcement, and exception-path lifecycle regressions:
   **30 passed** (`tests/test_rate_limit_unit.py` and
@@ -170,9 +192,17 @@ connect to PostgreSQL.
 - The database-free run-isolation regression keys its in-memory bucket stand-in
   with the production client-IP hash and `(scope, subject_hash)` identity. It
   does not replace PostgreSQL integration verification, which remains pending.
-- Single-scenario and complete 40-intent evaluations were not rerun in this
-  execution; the supplied report is the only after-fix evaluation evidence
-  recorded here.
-- Database integration and full backend test results remain **PENDING**. The
-  current execution environment has no `TEST_DATABASE_URL`; no database
-  connection or database-backed test was run.
+- The fresh report records a completed backend-policy evaluation. It does not
+  evaluate live assistant responses or establish live model quality.
+- The full backend test suite and broader database integration coverage are
+  separate from this report; consult their test-run evidence for status.
+
+## Deployment and runtime verification boundary
+
+The supplied project links identify the Vercel frontend and Render backend;
+the application database provider is Neon PostgreSQL. Their availability,
+configured environment, live database connectivity, model access, and
+end-to-end ordering behavior have not been independently tested by this
+documentation update. `/health` is liveness-only and does not prove database
+readiness. Do not treat deployment links or backend-policy evaluation results
+as evidence of live-model behavior or a completed order.

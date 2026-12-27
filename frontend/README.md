@@ -5,6 +5,16 @@ The Next.js app proxies browser requests to the FastAPI backend. Keep
 routes. Authentication tokens are stored in the `HttpOnly` `twiggy_session`
 cookie and are never returned to client code.
 
+## Hosted application
+
+- Production frontend (Vercel): https://twiggy-genie-blush-ten.vercel.app/
+- Backend API origin (Render): https://twiggy-genie-api1.onrender.com
+- Streamable HTTP MCP endpoint:
+  https://twiggy-genie-api1.onrender.com/mcp
+
+These are the supplied deployment URLs. This documentation update did not
+probe them or independently verify their runtime behavior.
+
 ## Configuration
 
 Set server-only variables in the hosting environment (or in an untracked
@@ -64,7 +74,10 @@ deployment with `/mcp` appended. The backend's `CORS_ORIGINS` must include the
 exact frontend origin; its `MCP_ALLOWED_HOSTS` must allow the backend host and
 `MCP_ALLOWED_ORIGINS` must allow the frontend origin. Production URLs must use
 HTTPS. Development's localhost aliases are accepted only when scheme and port
-match; production requires exact origin matching.
+match; production requires exact origin matching. For the supplied deployments,
+the frontend origin is `https://twiggy-genie-blush-ten.vercel.app`, the backend
+origin is `https://twiggy-genie-api1.onrender.com`, and its MCP endpoint is
+the backend origin plus `/mcp`.
 
 Generate and store secret values with an approved local/host secret manager.
 Never commit generated values. `BACKEND_URL`, `MCP_SERVER_URL`,
@@ -82,12 +95,12 @@ application-controlled. `place_order`, `preview_order`, `cancel_order`, and
 allergens are normalized and saved to the user's cart before model tools run;
 unsupported allergens pause recommendations and ordering.
 
-No route currently declares `export const maxDuration`; provider/platform
-defaults therefore apply, and host-specific duration limits remain pending
-provider selection. The backend proxy applies a 30-second timeout to each
-backend fetch; MCP initialization has 8-second and 15-second client timeouts.
-These are application request timeouts, not Next.js route `maxDuration`
-settings.
+The chat API route exports `maxDuration = 60`, setting its route duration to
+60 seconds. Actual limits may depend on the Vercel plan and platform
+configuration. The backend proxy applies a 30-second timeout to each backend
+fetch; MCP initialization has 8-second and 15-second client timeouts. These
+are application request timeouts, distinct from the route's `maxDuration`
+setting.
 
 The root layout imports Geist and Geist Mono through `next/font/google`.
 Next.js downloads these fonts during `next build`; if Google Fonts cannot be
